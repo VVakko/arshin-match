@@ -1,22 +1,28 @@
-"""Billing XLSX -> ``arshin.billing`` (match pipeline, stage 1).
+"""Billing XLSX -> ``arshin.billing`` -> matching query (the ``match`` pipeline).
 
-Reads a billing export workbook with ``openpyxl``, normalizes every serial
-number with the calibrated rule (:func:`arshin_match.rules.normalize_serial`)
-and uploads the meter list into ``arshin.billing`` with ``INSERT ... FORMAT
-CSV`` under a unique ``run_id``, so concurrent runs cannot interfere with
-each other (the matching query of stage 2 filters on that ``run_id``).
+Stage 1 reads a billing export workbook with ``openpyxl``, normalizes every
+serial number with the calibrated rule
+(:func:`arshin_match.rules.normalize_serial`) and uploads the meter list into
+``arshin.billing`` with ``INSERT ... FORMAT CSV`` under a unique ``run_id``, so
+concurrent runs cannot interfere with each other (the matching query filters on
+that ``run_id``).
+
+Stage 2 runs the calibrated matching query (AGENTS.md "Matching rules"): an
+INNER join of the billing list against ``poverki`` on the normalized serial,
+with the electricity-meter filter **inside** the ``poverki`` subquery (outside
+it the join probes all ~582M rows instead of ~13M), a LEFT JOIN to ``grsi``
+for the registry title and maker, and the result ordered by ``row_no`` then
+``verification_date DESC``.  The answer comes back as ``FORMAT Parquet`` and is
+read with pyarrow.  The result sheets («Аршин2»/«Финал») build on this table
+and are added by their own items.
 
 Column headers are configurable through ``--columns-map`` (a JSON object
 ``{logical: header}`` merged over the defaults).  The defaults are the
-headers of the versioned sample ``data/sample.xlsx`` (SPEC §4.4):
+headers of the versioned sample ``data/sample.xlsx``:
 ``Номер строки``, ``Серийный номер``, ``Тип ПУ``, ``Модель``.  The four
 default fields must be present in the sheet; ``dogovor``/``kod_object``/``id``
 are optional — a map may name them, and a sheet may lack them (the sample
 does), in which case they read as empty strings.
-
-This module is stage 1 of ``arshin-match match``: the matching query and the
-result sheets («Аршин2»/«Финал») build on the ``run_id`` uploaded here and
-are added by their own items.
 """
 
 from __future__ import annotations
@@ -34,11 +40,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import openpyxl
+import pyarrow as pa
+import pyarrow.parquet as pq
 
-from .ch import ClickHouseClient
+from .ch import ClickHouseClient, _check_ident
 from .config import Settings, load_settings
 from .load import ensure_schema
-from .rules import normalize_serial
+from .rules import electricity_filter_sql, normalize_serial, serial_norm_sql
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +286,125 @@ def upload_billing(
     return {"table": BILLING_TABLE, "run_id": run_id, "rows": total, "chunks": chunks}
 
 
+# -- matching query (stage 2) --------------------------------------------------------
+
+# Columns of the matching answer, in order (the result sheets map onto these).
+MATCH_COLUMNS = (
+    "row_no",
+    "serial",
+    "serial_norm",
+    "tip",
+    "model",
+    "vri_id",
+    "mit_number",
+    "mit_title",
+    "mit_notation",
+    "mi_modification",
+    "mi_number",
+    "verification_date",
+    "valid_date",
+    "org_title",
+    "result_docnum",
+    "applicability",
+    "grsi_title",
+    "maker",
+)
+
+
+@dataclass(frozen=True)
+class MatchTables:
+    """Tables the matching query joins; the integration tests point it at
+    scratch tables (the DB user may only create tables inside ``ARSHIN_DB``)."""
+
+    billing: str = BILLING_TABLE
+    poverki: str = "poverki"
+    grsi: str = "grsi"
+
+
+MATCH_TABLES = MatchTables()
+
+
+def match_sql(run_id: int, database: str, tables: MatchTables = MATCH_TABLES) -> str:
+    """The calibrated matching query for one ``run_id`` (AGENTS.md rules).
+
+    The electricity filter is **inside** the ``poverki`` subquery; the join key
+    is the normalized serial on both sides; ``grsi`` is LEFT-joined on the
+    registry number for the «Наименование»/«Производитель» columns; the sort
+    is ``row_no`` then ``verification_date DESC``.
+    """
+    db = _check_ident("database", database)
+    billing = _check_ident("billing table", tables.billing)
+    poverki = _check_ident("poverki table", tables.poverki)
+    grsi = _check_ident("grsi table", tables.grsi)
+    return f"""
+SELECT
+    b.row_no,
+    b.serial,
+    b.serial_norm,
+    b.tip,
+    b.model,
+    p.vri_id,
+    p.mit_number,
+    p.mit_title,
+    p.mit_notation,
+    p.mi_modification,
+    p.mi_number,
+    p.verification_date,
+    p.valid_date,
+    p.org_title,
+    p.result_docnum,
+    p.applicability,
+    g.title AS grsi_title,
+    g.maker AS maker
+FROM {db}.{billing} AS b
+INNER JOIN (
+    SELECT
+        vri_id, mit_number, mit_title, mit_notation, mi_modification,
+        mi_number, verification_date, valid_date, org_title,
+        result_docnum, applicability
+    FROM {db}.{poverki}
+    WHERE {electricity_filter_sql()}
+) AS p ON b.serial_norm = {serial_norm_sql("p.mi_number")}
+LEFT JOIN {db}.{grsi} AS g ON p.mit_number = g.grsi
+WHERE b.run_id = {int(run_id)}
+ORDER BY b.row_no ASC, p.verification_date DESC
+""".strip()
+
+
+def parse_match_response(payload: bytes) -> pa.Table:
+    """Decode a ``FORMAT Parquet`` answer into a pyarrow table."""
+    return pq.read_table(io.BytesIO(payload))
+
+
+def run_match(
+    client: ClickHouseClient,
+    run_id: int,
+    *,
+    tables: MatchTables = MATCH_TABLES,
+    progress: Callable[[str], None] | None = None,
+) -> tuple[pa.Table, dict]:
+    """Run the matching query for ``run_id`` and parse the parquet answer."""
+    progress = progress or (lambda msg: logger.info("%s", msg))
+    sql = match_sql(run_id, client.settings.db, tables)
+    payload = client.query(sql, fmt="Parquet")
+    table = parse_match_response(payload)
+    matched_rows = 0
+    if table.num_rows:
+        matched_rows = len(
+            pa.compute.unique(table.column("row_no")).drop_null().to_pylist()
+        )
+    report = {
+        "run_id": int(run_id),
+        "records": table.num_rows,
+        "matched_rows": matched_rows,
+    }
+    progress(
+        f"match run {run_id}: {report['records']:,} record(s), "
+        f"{report['matched_rows']:,} billing row(s) with a hit"
+    )
+    return table, report
+
+
 # -- CLI -----------------------------------------------------------------------------
 
 
@@ -353,13 +480,18 @@ def run(args: argparse.Namespace, settings: Settings | None = None) -> int:
     client = ClickHouseClient(settings)
     if not client.has_table(BILLING_TABLE, settings.db):
         ensure_schema(client)  # self-heal a missing/partial schema
-    report.update(upload_billing(client, extract.rows, new_run_id()))
+    run_id = new_run_id()
+    report.update(upload_billing(client, extract.rows, run_id))
+    table, match_report = run_match(client, run_id)
+    report.update(match_report)
+    if table.num_rows == 0:
+        raise MatchError(
+            f"{in_file}: no verification records matched any serial "
+            "(is arshin.poverki loaded? run arshin-match update)"
+        )
     _emit(report, args.json)
     if not args.json:
-        print(
-            "note: the matching query and the result sheets are not implemented "
-            f"yet; the billing list is loaded as run_id={report['run_id']}"
-        )
+        print("note: the result sheets («Аршин2»/«Финал») are not implemented yet")
     return 0
 
 
@@ -367,7 +499,9 @@ def main(argv: list[str] | None = None) -> int:
     """Standalone entry point (``python -m arshin_match.match``)."""
     parser = argparse.ArgumentParser(
         prog="arshin-match match",
-        description="Load a billing XLSX meter list into arshin.billing.",
+        description=(
+            "Match a billing XLSX meter list against the verification database."
+        ),
     )
     add_arguments(parser)
     args = parser.parse_args(argv)

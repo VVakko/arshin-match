@@ -2,7 +2,7 @@
 
 No network and no database: the workbook fixtures are read directly and the
 ClickHouse client is replaced with a fake that records the uploaded CSV
-chunks.  ``data/sample.xlsx`` (SPEC §4.4) is the versioned real-data fixture.
+chunks.  ``data/sample.xlsx`` is the versioned real-data fixture.
 """
 
 import argparse
@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 
 import openpyxl
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from arshin_match import match as m
@@ -22,6 +24,13 @@ MINI = FIXTURES / "mini-billing.xlsx"
 SAMPLE = Path(__file__).parents[1] / "data" / "sample.xlsx"
 
 
+def match_payload(row_nos=(1,)):
+    """A minimal ``FORMAT Parquet`` answer for the matching query."""
+    buf = io.BytesIO()
+    pq.write_table(pa.table({"row_no": pa.array(row_nos, pa.uint32())}), buf)
+    return buf.getvalue()
+
+
 @pytest.fixture
 def settings():
     """Settings pointing at an unreachable URL; nothing connects in these tests."""
@@ -29,10 +38,11 @@ def settings():
 
 
 class FakeClient:
-    """Stands in for ClickHouseClient; records CSV uploads and queries."""
+    """Stands in for ClickHouseClient; records the uploaded CSV chunks."""
 
-    def __init__(self, has_billing=True):
+    def __init__(self, has_billing=True, match_rows=(1,)):
         self.has_billing = has_billing
+        self.match_rows = match_rows
         self.uploads: list[tuple[str, bytes]] = []
         self.queries: list[str] = []
         self.settings = load_settings(environ={"ARSHIN_CH_URL": "http://db.test:8123/"})
@@ -45,6 +55,8 @@ class FakeClient:
 
     def query(self, sql, fmt=None):
         self.queries.append(sql)
+        if "INNER JOIN" in sql:  # the stage-2 matching query
+            return match_payload(self.match_rows)
         return b""
 
 
@@ -91,7 +103,7 @@ def test_read_mini_default_columns():
 
 
 def test_read_sample_invariant():
-    # SPEC §4.4: 250 rows, 250 unique normalized serials.
+    # 250 rows, 250 unique normalized serials.
     extract = m.read_billing(SAMPLE)
     assert extract.sheet == "Лист1"
     assert len(extract.rows) == 250
@@ -283,8 +295,19 @@ def test_run_uploads_billing(settings, monkeypatch, capsys):
     assert report["rows"] == 7
     assert report["chunks"] == 1
     assert report["run_id"] > 0
+    assert report["records"] == 1
+    assert report["matched_rows"] == 1
     assert report["out"] == str(MINI.with_suffix(".result.xlsx"))
     assert [table for table, _ in client.uploads] == ["billing"]
+    assert any("INNER JOIN" in sql for sql in client.queries)
+
+
+def test_run_without_any_match_errors(settings, monkeypatch, capsys):
+    client = FakeClient(match_rows=())
+    monkeypatch.setattr(m, "ClickHouseClient", lambda s, *a, **k: client)
+    with pytest.raises(m.MatchError, match="no verification records"):
+        m.run(parse_args(["--in", str(MINI), "--json"]), settings)
+    capsys.readouterr()
 
 
 def test_run_applies_schema_when_billing_missing(settings, monkeypatch, capsys):
