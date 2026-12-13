@@ -13,7 +13,7 @@ with the electricity-meter filter **inside** the ``poverki`` subquery (outside
 it the join probes all ~582M rows instead of ~13M), a LEFT JOIN to ``grsi``
 for the registry title and maker, and the result ordered by ``row_no`` then
 ``verification_date DESC``.  The answer comes back as ``FORMAT Parquet`` and is
-read with pyarrow.  The result sheets («Аршин2»/«Финал») build on this table
+read with pyarrow.  The result sheets («Аршин»/«Финал») build on this table
 and are added by their own items.
 
 Column headers are configurable through ``--columns-map`` (a JSON object
@@ -491,7 +491,7 @@ def run(args: argparse.Namespace, settings: Settings | None = None) -> int:
         )
     _emit(report, args.json)
     if not args.json:
-        print("note: the result sheets («Аршин2»/«Финал») are not implemented yet")
+        print("note: the result sheets («Аршин»/«Финал») are not implemented yet")
     return 0
 
 

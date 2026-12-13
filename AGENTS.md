@@ -22,7 +22,7 @@ monthly rebuild, no delta loading.
 * Code, docstrings, comments and this file: **English**.
 * `README.md` and `docs/`: **Russian** (the users are Russian utility engineers).
 * Keep Russian only where translation is impossible: filter literals
-  (`ЭЛЕКТР`, `СЧЁТЧИК`, `ВАТТ-ЧАС`), SQL, sheet names (`Аршин2`, `Финал`)
+  (`ЭЛЕКТР`, `СЧЁТЧИК`, `ВАТТ-ЧАС`), SQL, sheet names (`Аршин`, `Финал`)
   and column headers.
 
 ## Hard rules
@@ -193,7 +193,7 @@ a fully loaded `arshin.poverki` (250/250).
 
 ## Result format (XLSX)
 
-* Sheet **`Аршин2`** — 19 columns: `№ строки, Номер договора, Код объекта, ID,
+* Sheet **`Аршин`** — 19 columns: `№ строки, Номер договора, Код объекта, ID,
   № реестра, Наименование, Обозначение типа, Тип ПУ из Биллинга,
   Модификация ПУ из Биллинга, Модификация, Зав. номер, Дата поверки,
   Действ. до, Пригоден, Поверитель, № документа, Производитель,
@@ -295,7 +295,7 @@ src/arshin_match/
   load.py              parquet → ClickHouse, --reset via EXCHANGE TABLES
   grsi.py              ГРСИ registry JSON API → parquet → load via EXCHANGE TABLES
   match.py             XLSX → temp table → matching query
-  xlsxwrite.py         sheets «Аршин2»/«Финал» (XML edit + openpyxl reference)
+  xlsxwrite.py         sheets «Аршин»/«Финал» (XML edit + openpyxl reference)
   selftest.py          offline end-to-end check: generated 10k-row fixture → load → match
   rules.py             normalization and SQL filter fragments (see Matching rules)
   cli.py               argparse, subcommands, --json
