@@ -195,6 +195,9 @@ ClickHouse 26.8 / image `clickhouse/clickhouse-server`:
 * there is no `EXCHANGE` privilege to grant — `EXCHANGE TABLES` (like `RENAME`)
   is permitted by `SELECT + CREATE + INSERT + DROP` on both tables, so
   `GRANT ... EXCHANGE ...` is a syntax error and a bad user config kills startup;
+* inside `users.d/*.xml` `<grants><query>` the grantee is implicit (the user
+  being defined) — writing `GRANT ... TO <user>` kills startup with
+  `Code 347: You can't specify grantees in query using config file`;
 * `CREATE TABLE ... LIKE ...` is a syntax error in 26.8 — clone a table
   structure with `CREATE TABLE [IF NOT EXISTS] <new> AS <existing>`;
 * `has(String, substring)` is rejected in 26.8 (first argument must be an

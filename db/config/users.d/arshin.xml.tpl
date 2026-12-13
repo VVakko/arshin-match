@@ -11,6 +11,9 @@
   dedicated privilege in ClickHouse — like RENAME, it is permitted by
   SELECT + CREATE + INSERT + DROP on both tables. Access to system.* is
   always allowed, so has_table()/system.parts checks need no extra grants.
+  Inside <grants><query> the grantee is implicit (the user being defined):
+  writing "TO arshin" kills the server at startup with
+  "You can't specify grantees in query using config file" (Code 347).
 -->
 <clickhouse>
     <users>
@@ -25,7 +28,7 @@
             <profile>default</profile>
             <quota>default</quota>
             <grants>
-                <query>GRANT SELECT, INSERT, CREATE, DROP ON arshin.* TO arshin</query>
+                <query>GRANT SELECT, INSERT, CREATE, DROP ON arshin.*</query>
             </grants>
         </arshin>
     </users>
