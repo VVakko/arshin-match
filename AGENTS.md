@@ -123,11 +123,16 @@ Skip indexes: `minmax` on `valid_date`, `set(0)` on `mit_number`.
 
 ### Helper tables
 
-* `arshin.grsi (grsi String, title String, maker String)` — `ORDER BY grsi`,
-  ГРСИ registry reference (~104k rows) feeding the «Наименование» and
-  «Производитель» columns. Refreshed by `arshin-match grsi` (JSON API →
-  parquet → staging `grsi_new` → `EXCHANGE TABLES`); an empty table only
-  leaves those columns empty — the `LEFT JOIN` never drops result rows.
+* `arshin.grsi (grsi, title, maker, status, sys_status, procedure, pub_date,
+  mpi, mpi_years, periodic, party_check, notation, record_id, fs_id,
+  alfresco_id, extra Map(String, String))` — `ORDER BY grsi`, ГРСИ registry
+  reference (~104k rows, schema version 2) feeding the «Наименование» and
+  «Производитель» columns; `extra` keeps every remaining non-empty API
+  property keyed by name. Refreshed by `arshin-match grsi` (JSON API →
+  parquet → staging `grsi_new` recreated from the schema DDL → `EXCHANGE
+  TABLES`, which also migrates a schema change — no `ALTER` in the grant
+  contract); an empty table only leaves those columns empty — the `LEFT
+  JOIN` never drops result rows.
 * `arshin.billing (run_id UInt64, row_no UInt32, serial String, serial_norm String,
   tip String, model String)` — `ORDER BY (run_id, serial_norm)`, the input meter
   list; `run_id` keeps concurrent runs from interfering.

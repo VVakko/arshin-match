@@ -1,26 +1,32 @@
 """Download the ГРСИ registry (ФГИС «Аршин» registry №4) as a parquet dataset.
 
-The registry reference ``grsi, title, maker`` feeds the «Наименование» and
-«Производитель» columns of the result sheets (``arshin.grsi``).  The source
-is the registry's own JSON API::
+The registry reference feeds the «Наименование» and «Производитель» columns
+of the result sheets (``arshin.grsi``) and keeps every useful scalar property
+of the registry.  The source is the registry's own JSON API::
 
     GET {ARSHIN_GRSI_URL}?pageNumber=N&pageSize=500
 
 The answer is JSON ``result.items[]``; every record carries ``properties[]``
-with ``name``/``title``/``value``, of which «Номер в госреестре»,
-«Наименование СИ» and «Изготовитель» are kept.  Errors arrive with HTTP 200:
-the real status is the ``status`` field of the body.  The WAF throttles
-request bursts (HTTP 403 + ``Request ID`` for minutes), so pages are read
-one at a time with a pause between them and retries with exponential
-backoff.  The proxy and the session cookie are the same as for the snapshot
-(``ARSHIN_PROXY``, ``ARSHIN_COOKIE``).
+with ``name``/``title``/``value``.  Properties with their own columns are the
+registry number, title, maker, status, system status, procedure, publication
+date, verification interval (text and years), periodic/batch verification
+flags and type designation; every other non-empty property goes to the
+``extra`` map keyed by the API property name (``foei:*``), so API changes
+never silently lose data.  Errors arrive with HTTP 200: the real status is
+the ``status`` field of the body.  The WAF throttles request bursts
+(HTTP 403 + ``Request ID`` for minutes), so pages are read one at a time
+with a pause between them and retries with exponential backoff.  The proxy
+and the session cookie are the same as for the snapshot (``ARSHIN_PROXY``,
+``ARSHIN_COOKIE``).
 
-The artifact is ``<ARSHIN_DATA_DIR>/grsi/grsi.parquet`` (three String
-columns) plus ``manifest.json`` (row count, schema version, date).
+The artifact is ``<ARSHIN_DATA_DIR>/grsi/grsi.parquet`` (typed columns,
+schema version 2) plus ``manifest.json`` (row count, schema version, date).
 Duplicate registry numbers are collapsed deterministically: the record with
-the smallest «Номер записи» wins.  Unless ``--no-load`` is given, the
-dataset is loaded into ``arshin.grsi`` through the staging table
-``grsi_new`` — ``DROP`` + ``CREATE ... AS grsi``, ``INSERT ... FORMAT
+the smallest «Номер записи» wins.  Unless ``--no-load`` is given, the dataset
+is loaded into ``arshin.grsi`` through the staging table ``grsi_new`` —
+``DROP`` + ``CREATE`` from the DDL in ``db/init/01-schema.sql`` (retargeted
+to the staging name, so a schema change migrates through the swap without
+``ALTER``, which the grant contract does not include), ``INSERT ... FORMAT
 Parquet``, a row-count check against the manifest and ``EXCHANGE TABLES``:
 the same atomic pattern as ``load --reset``.
 
@@ -36,10 +42,11 @@ import datetime as dt
 import json
 import logging
 import random
+import re
 import sys
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pyarrow as pa
@@ -49,7 +56,7 @@ import requests
 from .ch import ClickHouseClient
 from .config import Settings, load_settings
 from .download import build_session
-from .load import count_rows, ensure_schema
+from .load import DEFAULT_SCHEMA_FILE, count_rows, ensure_schema, schema_statements
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +65,7 @@ DEFAULT_MAX_RETRIES = 6
 DEFAULT_RETRY_BACKOFF = 3.0  # seconds, doubled per attempt
 DEFAULT_PAGE_PAUSE = 0.7  # seconds between pages (the WAF dislikes bursts)
 DEFAULT_PAGE_TIMEOUT = 120.0  # seconds per page request
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 OUT_SUBDIR = "grsi"
 PARQUET_NAME = "grsi.parquet"
 MANIFEST_NAME = "manifest.json"
@@ -72,6 +79,37 @@ FIELD_GRSI = "foei:NumberSI"  # «Номер в госреестре»
 FIELD_TITLE = "foei:NameSI"  # «Наименование СИ»
 FIELD_MAKER = "foei:ManufacturerTotalSI"  # «Изготовитель»
 FIELD_RECORD = "foei:number"  # «Номер записи»
+FIELD_STATUS = "foei:StatusSI"  # «Статус»
+FIELD_SYS_STATUS = "foei:status"  # «Системный статус»
+FIELD_PROCEDURE = "foei:ProcedSI"  # «Процедура»
+FIELD_PUB_DATE = "foei:date"  # «Дата опубликования» (dd.mm.yyyy)
+FIELD_MPI = "foei:MPISI"  # «МПИ» (human readable, e.g. «1 год»)
+FIELD_MPI_YEARS = "foei:YearSI"  # «Лет»
+FIELD_PERIODIC = "foei:NextVerifSI"  # «Наличие периодической поверки»
+FIELD_PARTY = "foei:PartVerifSI"  # «Допускается поверка партии»
+FIELD_NOTATION = "foei:DesignationSI"  # «Обозначение типа СИ»
+
+# properties with their own columns; everything else goes to `extra`
+TYPED_FIELDS = frozenset(
+    {
+        FIELD_GRSI,
+        FIELD_TITLE,
+        FIELD_MAKER,
+        FIELD_RECORD,
+        FIELD_STATUS,
+        FIELD_SYS_STATUS,
+        FIELD_PROCEDURE,
+        FIELD_PUB_DATE,
+        FIELD_MPI,
+        FIELD_MPI_YEARS,
+        FIELD_PERIODIC,
+        FIELD_PARTY,
+        FIELD_NOTATION,
+    }
+)
+
+# «Обозначение типа СИ» spells out its absence; an empty column reads better.
+NOTATION_MISSING = "Обозначение отсутствует"
 
 
 class GrsiError(RuntimeError):
@@ -86,6 +124,18 @@ class GrsiRecord:
     title: str
     maker: str
     record_no: int
+    status: str = ""
+    sys_status: str = ""
+    procedure: str = ""
+    pub_date: dt.date | None = None
+    mpi: str = ""
+    mpi_years: int | None = None
+    periodic: str = ""
+    party_check: str = ""
+    notation: str = ""
+    fs_id: str = ""
+    alfresco_id: str = ""
+    extra: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -107,6 +157,24 @@ def _property_values(item: dict) -> dict[str, str]:
     return values
 
 
+def _parse_pub_date(value: str) -> dt.date | None:
+    """Parse «Дата опубликования» (``dd.mm.yyyy``); anything else is ``None``."""
+    try:
+        day, month, year = (int(part) for part in value.split("."))
+        return dt.date(year, month, day)
+    except (ValueError, AttributeError):
+        return None
+
+
+def _parse_years(value: str) -> int | None:
+    """Parse «Лет» into an ``UInt16``-safe int; garbage becomes ``None``."""
+    try:
+        years = int(value)
+    except (TypeError, ValueError):
+        return None
+    return years if 0 <= years <= 65535 else None
+
+
 def _record_from_item(item: dict) -> GrsiRecord | None:
     """Build a record from one API item; ``None`` without a registry number."""
     values = _property_values(item)
@@ -117,11 +185,31 @@ def _record_from_item(item: dict) -> GrsiRecord | None:
         record_no = int(values.get(FIELD_RECORD) or 0)
     except ValueError:
         record_no = 0
+    notation = values.get(FIELD_NOTATION, "")
+    if notation == NOTATION_MISSING:
+        notation = ""
+    extra = {
+        name: value
+        for name, value in sorted(values.items())
+        if value and name != "None" and name not in TYPED_FIELDS
+    }
     return GrsiRecord(
         grsi=grsi,
         title=values.get(FIELD_TITLE, ""),
         maker=values.get(FIELD_MAKER, ""),
         record_no=record_no,
+        status=values.get(FIELD_STATUS, ""),
+        sys_status=values.get(FIELD_SYS_STATUS, ""),
+        procedure=values.get(FIELD_PROCEDURE, ""),
+        pub_date=_parse_pub_date(values.get(FIELD_PUB_DATE, "")),
+        mpi=values.get(FIELD_MPI, ""),
+        mpi_years=_parse_years(values.get(FIELD_MPI_YEARS, "")),
+        periodic=values.get(FIELD_PERIODIC, ""),
+        party_check=values.get(FIELD_PARTY, ""),
+        notation=notation,
+        fs_id=str(item.get("id") or ""),
+        alfresco_id=str(item.get("alfrescoId") or ""),
+        extra=extra,
     )
 
 
@@ -186,7 +274,7 @@ def read_manifest(out_dir: Path) -> dict | None:
 def write_dataset(
     records: list[GrsiRecord], out_dir: Path, *, registry_total: int, fetched: int
 ) -> dict:
-    """Write ``grsi.parquet`` (typed String columns) and ``manifest.json``."""
+    """Write ``grsi.parquet`` (typed columns) and ``manifest.json``."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     table = pa.table(
@@ -194,6 +282,21 @@ def write_dataset(
             "grsi": pa.array([r.grsi for r in records], pa.string()),
             "title": pa.array([r.title for r in records], pa.string()),
             "maker": pa.array([r.maker for r in records], pa.string()),
+            "status": pa.array([r.status for r in records], pa.string()),
+            "sys_status": pa.array([r.sys_status for r in records], pa.string()),
+            "procedure": pa.array([r.procedure for r in records], pa.string()),
+            "pub_date": pa.array([r.pub_date for r in records], pa.date32()),
+            "mpi": pa.array([r.mpi for r in records], pa.string()),
+            "mpi_years": pa.array([r.mpi_years for r in records], pa.uint16()),
+            "periodic": pa.array([r.periodic for r in records], pa.string()),
+            "party_check": pa.array([r.party_check for r in records], pa.string()),
+            "notation": pa.array([r.notation for r in records], pa.string()),
+            "record_id": pa.array([r.record_no for r in records], pa.uint64()),
+            "fs_id": pa.array([r.fs_id for r in records], pa.string()),
+            "alfresco_id": pa.array([r.alfresco_id for r in records], pa.string()),
+            "extra": pa.array(
+                [dict(r.extra) for r in records], pa.map_(pa.string(), pa.string())
+            ),
         }
     )
     parquet_path = out_dir / PARQUET_NAME
@@ -295,6 +398,29 @@ class GrsiExporter:
 # -- loading -----------------------------------------------------------------------
 
 
+def staging_ddl(
+    database: str, staging: str, schema_file: Path = DEFAULT_SCHEMA_FILE
+) -> str:
+    """``CREATE`` for the staging table, taken from the ``grsi`` DDL of the schema.
+
+    ``db/init/01-schema.sql`` stays the single source of truth for the registry
+    schema; the statement is only retargeted to the staging name.  Building
+    the staging from the DDL (instead of ``CREATE ... AS <main>``) is what
+    lets a schema change migrate through ``EXCHANGE TABLES`` without ``ALTER``
+    (not in the grant contract, AGENTS.md); EXCHANGE itself does not require
+    identical structures (verified on ClickHouse 26.8).
+    """
+    pattern = re.compile(
+        rf"^CREATE TABLE IF NOT EXISTS {re.escape(database)}\.grsi(?![\w])"
+    )
+    for statement in schema_statements(database, schema_file):
+        if pattern.match(statement):
+            return pattern.sub(
+                f"CREATE TABLE IF NOT EXISTS {database}.{staging}", statement, count=1
+            )
+    raise GrsiError(f"the schema file does not define {database}.grsi")
+
+
 def load_registry(
     client: ClickHouseClient,
     parquet_path: Path,
@@ -306,9 +432,10 @@ def load_registry(
 ) -> dict:
     """Atomically load ``grsi.parquet`` into ``database.grsi``.
 
-    The parquet file goes into the staging table — dropped and recreated with
-    ``CREATE ... AS <table>``, so an interrupted run cannot leave partial data
-    behind — the row count is checked against the manifest, and only then
+    The parquet file goes into the staging table — dropped and recreated from
+    the schema DDL (see :func:`staging_ddl`, so an interrupted run cannot
+    leave partial data behind and a schema change migrates with the swap) —
+    the row count is checked against the manifest, and only then
     ``EXCHANGE TABLES`` swaps staging and main; the old reference stays in
     staging as an implicit rollback until the next load.  ``TRUNCATE`` is
     deliberately not used: it needs a privilege outside the grant contract
@@ -330,7 +457,7 @@ def load_registry(
         )
 
     client.query(f"DROP TABLE IF EXISTS {database}.{staging}")
-    client.query(f"CREATE TABLE {database}.{staging} AS {database}.{table}")
+    client.query(staging_ddl(database, staging))
     progress(f"{database}.{staging}: inserting {parquet_path.name}")
     with open(parquet_path, "rb") as fh:
         client.insert_parquet(staging, fh)
@@ -425,6 +552,12 @@ def run(
             raise GrsiError(
                 f"--skip-download: no dataset in {out_dir} "
                 "(run the command without --skip-download first)"
+            )
+        if manifest.get("schema_version") != SCHEMA_VERSION:
+            raise GrsiError(
+                f"--skip-download: dataset schema version "
+                f"{manifest.get('schema_version')!r}, this build expects "
+                f"{SCHEMA_VERSION} (run the command without --skip-download)"
             )
     else:
         manifest = GrsiExporter(settings, session).export(out_dir)

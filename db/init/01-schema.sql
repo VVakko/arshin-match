@@ -37,20 +37,36 @@ PARTITION BY toYear(ifNull(verification_date, toDate('1970-01-01')))
 ORDER BY (mi_number, mit_number)
 SETTINGS index_granularity = 8192;
 
--- GSI registry reference (~104k rows) feeding the result columns
--- «Наименование» and «Производитель».
+-- GSI registry reference (~104k rows): the «Наименование»/«Производитель»
+-- columns plus every useful scalar property of the registry API; `extra`
+-- keeps the remaining properties keyed by their API name (foei:*).
 CREATE TABLE IF NOT EXISTS arshin.grsi
 (
-    grsi  String COMMENT 'state registry (GSI) number',
-    title String COMMENT 'instrument title',
-    maker String COMMENT 'manufacturer'
+    grsi        String              COMMENT 'state registry (GSI) number',
+    title       String              COMMENT 'instrument title',
+    maker       String              COMMENT 'manufacturer',
+    status      String              COMMENT 'registry status (Действует / Не действует / Приостановлен)',
+    sys_status  String              COMMENT 'system status (Опубликована ...)',
+    procedure   String              COMMENT 'approval procedure',
+    pub_date    Nullable(Date)      COMMENT 'publication date',
+    mpi         String              COMMENT 'verification interval as text (МПИ)',
+    mpi_years   Nullable(UInt16)    COMMENT 'verification interval in years (Лет)',
+    periodic    String              COMMENT 'periodic verification exists (Да/Нет)',
+    party_check String              COMMENT 'batch verification allowed (Да/Нет)',
+    notation    String              COMMENT 'type designation (Обозначение типа СИ)',
+    record_id   UInt64              COMMENT 'registry record number (Номер записи)',
+    fs_id       String              COMMENT 'record id in FGIS Arshin',
+    alfresco_id String              COMMENT 'alfresco node id',
+    extra       Map(String, String) COMMENT 'remaining API properties keyed by name'
 )
 ENGINE = MergeTree
 ORDER BY grsi;
 
 -- Staging copy of grsi for the atomic swap (EXCHANGE TABLES) during `grsi`
--- loads; the same pattern as poverki_new.  AS guarantees identical structure,
--- which EXCHANGE requires.
+-- loads; the same pattern as poverki_new.  The `grsi` command recreates the
+-- staging from the DDL above (not `AS grsi`), so a schema change migrates
+-- through the EXCHANGE without ALTER (no ALTER in the grant contract);
+-- EXCHANGE itself does not require identical structures (verified on 26.8).
 CREATE TABLE IF NOT EXISTS arshin.grsi_new AS arshin.grsi;
 
 -- Input meter list of a match run; run_id keeps concurrent runs apart.
