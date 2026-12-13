@@ -27,12 +27,14 @@
 ### Машина A — база ClickHouse
 
 ```bash
-git clone <адрес репозитория> && cd arshin-match
-cp .env.example .env            # заполнить ARSHIN_CH_PASSWORD
-cd db
-./prepare.sh                    # генерирует файл пользователя из .env
+git clone <адрес репозитория> && cd arshin-match/db
+cp .env.example .env            # заполнить CLICKHOUSE_PASSWORD и ARSHIN_PASSWORD
+./prepare.sh                    # генерирует файл пользователя из db/.env (chmod 644)
 docker compose up -d            # ClickHouse 26.8 на портах 8123 и 9000
 ```
+
+`db/.env` — отдельный файл от `.env` машины B: `ARSHIN_PASSWORD` здесь должно
+совпадать с `ARSHIN_CH_PASSWORD` в конфигурации CLI.
 
 ### Машина B — CLI
 
