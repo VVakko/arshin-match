@@ -48,8 +48,10 @@ Two independent services:
 * **Machine B** — the CLI (`src/arshin_match/`), talks to the DB over HTTP only.
 
 The DB user needs `SELECT`/`INSERT` over HTTP plus `CREATE`, `INSERT`, `DROP`
-and `EXCHANGE` in the single `arshin` database. No SSH, no filesystem access on
-the DB server, no native client — and no user-files mount either: the service
+and `EXCHANGE` in the single `arshin` database, plus `SELECT` on
+`system.parts` (partition sizes for `stats`; ClickHouse does not open
+`system.parts` to ungranted users). No SSH, no filesystem access on the DB
+server, no native client — and no user-files mount either: the service
 exposes no directory for `file()`/`INTO OUTFILE` (the user lacks the `FILE`
 privilege anyway), so all bulk data goes in via `INSERT ... FORMAT Parquet`
 and all results come out as `FORMAT Parquet`.

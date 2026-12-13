@@ -7,10 +7,11 @@
   and refuses to open its ports otherwise.
 
   Grants follow the CLI<->DB contract (AGENTS.md): SELECT/INSERT over HTTP
-  plus CREATE/DROP in the single arshin database. EXCHANGE TABLES has no
-  dedicated privilege in ClickHouse — like RENAME, it is permitted by
-  SELECT + CREATE + INSERT + DROP on both tables. Access to system.* is
-  always allowed, so has_table()/system.parts checks need no extra grants.
+  plus CREATE/DROP in the single arshin database, plus SELECT on
+  system.parts (the stats command reads partition sizes there — ClickHouse
+  only lets every user read a small set of system tables, parts is not one
+  of them). EXCHANGE TABLES has no dedicated privilege in ClickHouse — like
+  RENAME, it is permitted by SELECT + CREATE + INSERT + DROP on both tables.
   Inside <grants><query> the grantee is implicit (the user being defined):
   writing "TO arshin" kills the server at startup with
   "You can't specify grantees in query using config file" (Code 347).
@@ -29,6 +30,7 @@
             <quota>default</quota>
             <grants>
                 <query>GRANT SELECT, INSERT, CREATE, DROP ON arshin.*</query>
+                <query>GRANT SELECT ON system.parts</query>
             </grants>
         </arshin>
     </users>
