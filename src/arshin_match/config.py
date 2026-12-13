@@ -1,4 +1,4 @@
-"""Configuration loading from the environment and ``.env`` (SPEC §3).
+"""Configuration loading from the environment and ``.env``.
 
 All settings come from environment variables; the code contains no paths or
 passwords.  Values already present in the real environment win over ``.env``

@@ -1,4 +1,4 @@
-"""Tests for configuration loading and validation (SPEC §3)."""
+"""Tests for configuration loading and validation."""
 
 import os
 from pathlib import Path

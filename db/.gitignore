@@ -1,0 +1,11 @@
+# Configuration (secrets)
+.env
+
+# ClickHouse service (db/): generated user configs and runtime directories
+config/users.d/*.xml
+data/*
+!data/.gitkeep
+logs/*
+!logs/.gitkeep
+dumps/*
+!dumps/.gitkeep

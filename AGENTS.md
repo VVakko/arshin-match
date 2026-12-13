@@ -191,6 +191,9 @@ ClickHouse 26.8 / image `clickhouse/clickhouse-server`:
 * the table function `parquet_scan` does not exist: local files go through
   `file(path, format)` with a path **inside** `user_files_path`;
 * `bytes_on_disk` is a column of `system.parts`, not of table data;
+* there is no `EXCHANGE` privilege to grant — `EXCHANGE TABLES` (like `RENAME`)
+  is permitted by `SELECT + CREATE + INSERT + DROP` on both tables, so
+  `GRANT ... EXCHANGE ...` is a syntax error and a bad user config kills startup;
 * Cyrillic aliases only inside backticks; the format name is
   `PrettyCompactNoEscapes`;
 * `init/*.sql` runs only on an empty `./data` — loading must be able to apply

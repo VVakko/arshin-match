@@ -1,0 +1,57 @@
+# ClickHouse service for arshin-match.
+#
+# First run (from this directory):
+#   cp .env.example .env    # fill in both passwords
+#   ./prepare.sh            # generate config/users.d/arshin.xml (chmod 644)
+#   docker compose up -d
+#
+# The CLI talks to this server over HTTP 8123 only (see AGENTS.md contract).
+
+services:
+  clickhouse:
+    # Version tags only — there is no lts/stable tag, and -distroless is
+    # unusable (no /bin/sh, so the healthcheck and client break).
+    image: "clickhouse/clickhouse-server:26.8"
+    container_name: "clickhouse-arshin"
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 60s
+
+    environment:
+      TZ: "Europe/Moscow"
+      # The default user is for in-container administration only (docker exec);
+      # the arshin user comes from config/users.d/arshin.xml (prepare.sh).
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?set CLICKHOUSE_PASSWORD in .env}
+
+    ports:
+      - "8123:8123" # HTTP — the only interface the CLI uses
+      - "9000:9000" # native protocol (unused by the CLI)
+
+    volumes:
+      - ./data:/var/lib/clickhouse
+      - ./logs:/var/log/clickhouse-server
+      # Mount config files individually: the entrypoint writes
+      # users.d/default-user.xml itself, so mounting the whole directory
+      # read-only breaks startup.
+      - ./config/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro
+      - ./config/users.d/arshin.xml:/etc/clickhouse-server/users.d/arshin.xml:ro
+      - ./init:/docker-entrypoint-initdb.d:ro
+      # Parquet snapshots are dropped here; user_files_path points at /data.
+      - ./dumps:/data:rw
+
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+
+    healthcheck:
+      # clickhouse-client is always present in the image, wget/curl is not.
+      test:
+        [
+          "CMD-SHELL",
+          "clickhouse-client --password \"$$CLICKHOUSE_PASSWORD\" --query 'SELECT 1' | grep -q 1",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
