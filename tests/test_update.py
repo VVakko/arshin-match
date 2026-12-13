@@ -69,7 +69,7 @@ def use_ok_stages(monkeypatch, *, doctor=None):
     """Patch every stage of ``update`` with a working fake."""
     monkeypatch.setattr(update, "Downloader", FakeDownloader)
 
-    def fake_convert(snapshot, out_dir, workers, progress=None):
+    def fake_convert(snapshot, out_dir, workers, progress=None, **kwargs):
         assert snapshot.name == SNAPSHOT.filename
         return {"rows": 582_184_471, "parquet_files": 57}
 
@@ -174,6 +174,40 @@ def test_full_run_text(settings, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "download    ok" in out
     assert "update: all stages completed" in out
+
+
+def test_convert_skipped_when_dataset_up_to_date(settings, monkeypatch, capsys):
+    use_ok_stages(monkeypatch)
+
+    def no_convert(*args, **kwargs):
+        raise AssertionError("convert must not run when the dataset matches")
+
+    monkeypatch.setattr(update, "convert", no_convert)
+    monkeypatch.setattr(
+        update,
+        "dataset_matches",
+        lambda snapshot, out_dir, source_md5=None: {
+            "rows": 582_184_471,
+            "parquet_files": 57,
+        },
+    )
+    assert update.run(parse(["update", "--json"]), settings) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is True
+    details = {s["stage"]: s["detail"] for s in report["stages"]}
+    assert "skipped" in details["to-parquet"]
+    assert "582,184,471" in details["to-parquet"]
+
+
+def test_force_skips_the_up_to_date_check(settings, monkeypatch, capsys):
+    use_ok_stages(monkeypatch)
+
+    def no_check(*args, **kwargs):
+        raise AssertionError("--force must not consult dataset_matches")
+
+    monkeypatch.setattr(update, "dataset_matches", no_check)
+    assert update.run(parse(["update", "--json", "--force"]), settings) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
 
 
 def test_download_failure_skips_remaining_stages(settings, monkeypatch, capsys):

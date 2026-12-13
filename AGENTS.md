@@ -130,7 +130,10 @@ plus `verification_year=other` for garbage dates. Columns are **typed**
 load is a plain `INSERT ... FORMAT Parquet` with no SQL conversion. Dates
 outside the target type range become `NULL` at conversion time. A
 `manifest.json` (row count, schema version, snapshot date) lets `load` verify
-it inserted exactly what was converted.
+it inserted exactly what was converted. `to-parquet`/`update` skip a rebuild
+when the manifest already matches the snapshot (schema version, file name,
+`source_bytes`, and the recorded `source_md5` when present); `--force`
+rebuilds regardless.
 
 ## Matching rules (calibrated — change only with justification)
 

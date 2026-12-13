@@ -7,6 +7,7 @@ partition split: 2020:4 2021:5 2022:3 2023:3 2024:4 2025:2 other:4.
 """
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -196,8 +197,8 @@ def test_convert_twice_leaves_no_stale_parts(tmp_path):
     out = tmp_path / "ds"
     toparquet.convert(FIXTURE, out, workers=1)
     first_parts = len(list(out.rglob("*.parquet")))
-    manifest = toparquet.convert(FIXTURE, out, workers=1)
-    # the previous parts are gone: the second run writes the same number
+    manifest = toparquet.convert(FIXTURE, out, workers=1, force=True)
+    # the previous parts are gone: the forced rebuild writes the same number
     # of parts and the manifest still describes exactly what is on disk
     assert len(list(out.rglob("*.parquet"))) == first_parts
     assert manifest["rows"] == EXPECTED_ROWS
@@ -212,3 +213,87 @@ def test_convert_with_workers(tmp_path):
     assert manifest["bad_rows"] == EXPECTED_BAD
     assert manifest["by_year"] == EXPECTED_BY_YEAR
     assert len(read_parts(out)) == EXPECTED_ROWS
+
+
+# -- up-to-date detection -----------------------------------------------------------
+
+
+def fingerprints(out_dir: Path) -> dict:
+    """``path -> mtime_ns`` of the manifest and every part: any rewrite shows."""
+    files = [out_dir / "manifest.json", *sorted(out_dir.rglob("*.parquet"))]
+    return {p.relative_to(out_dir): p.stat().st_mtime_ns for p in files}
+
+
+def test_convert_second_run_skips_and_returns_manifest(tmp_path):
+    """A ready dataset is not rebuilt: files untouched, manifest returned."""
+    out = tmp_path / "ds"
+    toparquet.convert(FIXTURE, out, workers=1)
+    before = fingerprints(out)
+    manifest = toparquet.convert(FIXTURE, out, workers=1)
+    on_disk = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest == on_disk
+    assert fingerprints(out) == before
+
+
+def test_convert_force_rebuilds(tmp_path):
+    out = tmp_path / "ds"
+    toparquet.convert(FIXTURE, out, workers=1)
+    before = fingerprints(out)
+    manifest = toparquet.convert(FIXTURE, out, workers=1, force=True)
+    assert fingerprints(out) != before
+    assert manifest["rows"] == EXPECTED_ROWS
+    assert len(read_parts(out)) == EXPECTED_ROWS
+
+
+def test_convert_rebuilds_changed_snapshot(tmp_path):
+    """A different snapshot file (name or size) triggers a rebuild."""
+    out = tmp_path / "ds"
+    snap_a = tmp_path / "poverki.snapshot.20261201.csv.zip"
+    snap_b = tmp_path / "poverki.snapshot.20261202.csv.zip"
+    snap_a.write_bytes(FIXTURE.read_bytes())
+    toparquet.convert(snap_a, out, workers=1)
+
+    snap_b.write_bytes(FIXTURE.read_bytes())
+    manifest = toparquet.convert(snap_b, out, workers=1)
+    assert manifest["snapshot"] == snap_b.name
+    assert manifest["snapshot_date"] == "20261202"
+    assert len(read_parts(out)) == EXPECTED_ROWS
+
+
+def test_dataset_matches(tmp_path):
+    out = tmp_path / "ds"
+    manifest = toparquet.convert(FIXTURE, out, workers=1)
+    assert toparquet.dataset_matches(FIXTURE, out) == manifest
+    assert toparquet.dataset_matches(FIXTURE, tmp_path / "missing") is None
+    assert toparquet.dataset_matches(tmp_path / "nope.zip", out) is None
+
+    def rewrite(**changes):
+        text = json.dumps({**manifest, **changes})
+        (out / "manifest.json").write_text(text, encoding="utf-8")
+
+    rewrite(snapshot="poverki.snapshot.other.csv.zip")
+    assert toparquet.dataset_matches(FIXTURE, out) is None
+    rewrite(source_bytes=manifest["source_bytes"] + 1)
+    assert toparquet.dataset_matches(FIXTURE, out) is None
+    rewrite(schema_version=manifest["schema_version"] + 1)
+    assert toparquet.dataset_matches(FIXTURE, out) is None
+    rewrite(parquet_files=manifest["parquet_files"] + 1)
+    assert toparquet.dataset_matches(FIXTURE, out) is None  # parts missing
+
+
+def test_dataset_matches_md5(tmp_path):
+    """A recorded md5 is verified; a mismatch (or missing md5) rebuilds."""
+    out = tmp_path / "ds"
+    digest = hashlib.md5(FIXTURE.read_bytes()).hexdigest()
+    manifest = toparquet.convert(FIXTURE, out, workers=1, source_md5=digest)
+    assert manifest["source_md5"] == digest
+    assert toparquet.dataset_matches(FIXTURE, out) is not None
+    # the exporter advertises a different digest -> not this snapshot
+    assert toparquet.dataset_matches(FIXTURE, out, source_md5="0" * 32) is None
+
+    # a manifest recording a wrong digest describes a corrupt dataset
+    tampered = {**manifest, "source_md5": "0" * 32}
+    (out / "manifest.json").write_text(json.dumps(tampered), encoding="utf-8")
+    assert toparquet.dataset_matches(FIXTURE, out) is None
+    rebuilt = toparquet.convert(FIXTURE, out, workers=1)
+    assert "source_md5" not in rebuilt  # rebuilt, not the tampered manifest

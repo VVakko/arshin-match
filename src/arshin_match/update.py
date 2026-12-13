@@ -27,6 +27,7 @@ from .toparquet import (
     MANIFEST_NAME,
     ToParquetError,
     convert,
+    dataset_matches,
     find_snapshot,
 )
 
@@ -100,13 +101,17 @@ def _run_stage(name: str, runner) -> dict:
     }
 
 
-def execute(settings: Settings, date: str | None = None) -> tuple[bool, list[dict]]:
+def execute(
+    settings: Settings, date: str | None = None, force: bool = False
+) -> tuple[bool, list[dict]]:
     """Run the four stages in order; return ``(ok, per-stage reports)``.
 
     The first failed stage aborts the pipeline; the remaining stages are
     reported as ``skipped``.  The download stage fetches the base snapshot
     (deltas are a manual ``arshin-match download --with-deltas`` concern:
     the parquet dataset is always rebuilt from the base snapshot alone).
+    The to-parquet stage is a no-op when the existing dataset already
+    matches the snapshot (``manifest.json``); ``force=True`` rebuilds it.
     """
     dataset_dir = settings.data_dir / DATASET_DIRNAME
     ctx: dict = {}
@@ -116,10 +121,23 @@ def execute(settings: Settings, date: str | None = None) -> tuple[bool, list[dic
         plan = select_files(downloader.list_files(), date)
         paths = [downloader.download(f, settings.data_dir) for f in plan]
         ctx["snapshot"] = paths[0]
+        ctx["source_md5"] = plan[0].md5
         return f"{len(paths)} file(s), snapshot {ctx['snapshot'].name}"
 
     def do_convert() -> str:
-        manifest = convert(ctx["snapshot"], dataset_dir, settings.workers)
+        snapshot = ctx["snapshot"]
+        source_md5 = ctx.get("source_md5")
+        if not force:
+            existing = dataset_matches(snapshot, dataset_dir, source_md5)
+            if existing is not None:
+                return (
+                    f"dataset up to date, skipped: {existing['rows']:,} rows, "
+                    f"{existing['parquet_files']} part(s), "
+                    f"manifest {dataset_dir / MANIFEST_NAME}"
+                )
+        manifest = convert(
+            snapshot, dataset_dir, settings.workers, source_md5=source_md5
+        )
         return (
             f"{manifest['rows']:,} rows, {manifest['parquet_files']} part(s), "
             f"manifest {dataset_dir / MANIFEST_NAME}"
@@ -173,6 +191,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="download the newest snapshot not newer than this date (default: newest)",
     )
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help="rebuild the parquet dataset even if it already matches the snapshot",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="print the stage plan without executing anything",
@@ -199,7 +222,7 @@ def run(args: argparse.Namespace, settings: Settings | None = None) -> int:
             print("update: plan only, nothing executed (--dry-run)")
         return 0
 
-    ok, reports = execute(settings, args.date)
+    ok, reports = execute(settings, args.date, force=args.force)
     if args.json:
         print(json.dumps({"ok": ok, "stages": reports}, ensure_ascii=False))
     else:

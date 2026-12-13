@@ -16,6 +16,10 @@ everything else stays ``string`` so the load is a plain
 never overwrite each other.  A ``manifest.json`` records the row counts so
 ``load`` can verify it inserted exactly what was converted.
 
+A finished dataset is not rebuilt when its manifest already describes the
+snapshot (schema version, file name, byte size and — when recorded — the
+md5 digest); ``force=True`` (``--force``) rebuilds regardless.
+
 Runnable standalone (``python -m arshin_match.toparquet``); the CLI
 subcommand ``arshin-match to-parquet`` mounts :func:`add_arguments` and
 :func:`run`.
@@ -26,6 +30,7 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import hashlib
 import io
 import json
 import logging
@@ -417,6 +422,63 @@ def _process_unit(unit: Unit) -> dict:
 # -- orchestration ---------------------------------------------------------------
 
 
+def _file_md5(path: Path) -> str:
+    digest = hashlib.md5()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def read_manifest(out_dir: Path) -> dict | None:
+    """Load ``out_dir/manifest.json``; ``None`` when absent or unreadable."""
+    try:
+        with open(Path(out_dir) / MANIFEST_NAME, encoding="utf-8") as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return manifest if isinstance(manifest, dict) else None
+
+
+def dataset_matches(
+    snapshot: Path, out_dir: Path, source_md5: str | None = None
+) -> dict | None:
+    """Return the dataset manifest if ``out_dir`` already holds this snapshot.
+
+    The dataset is up to date when the manifest records the same schema
+    version, snapshot file name and byte size, its parts are still on disk,
+    and any md5 digest — recorded in the manifest or advertised by the
+    exporter (``source_md5``) — matches the file.  The digest is computed
+    only when one of the two is known, so the common check is free.
+    """
+    snapshot = Path(snapshot)
+    out_dir = Path(out_dir)
+    manifest = read_manifest(out_dir)
+    if manifest is None:
+        return None
+    if manifest.get("schema_version") != SCHEMA_VERSION:
+        return None
+    if manifest.get("snapshot") != snapshot.name:
+        return None
+    try:
+        size = snapshot.stat().st_size
+    except OSError:
+        return None
+    if manifest.get("source_bytes") != size:
+        return None
+    recorded = manifest.get("source_md5")
+    if recorded or source_md5:
+        digest = _file_md5(snapshot)
+        if recorded and digest != str(recorded).lower():
+            return None
+        if source_md5 and digest != source_md5.lower():
+            return None
+    parts = list(out_dir.glob("verification_year=*/*.parquet"))
+    if not parts or len(parts) != manifest.get("parquet_files"):
+        return None
+    return manifest
+
+
 def _clean_dataset(out_dir: Path) -> None:
     """Remove the parts and manifest of a previous conversion, if any."""
     manifest = out_dir / MANIFEST_NAME
@@ -431,16 +493,31 @@ def convert(
     out_dir: Path,
     workers: int = 1,
     progress: Callable[[str], None] | None = None,
+    force: bool = False,
+    source_md5: str | None = None,
 ) -> dict:
     """Convert ``snapshot`` into a partitioned parquet dataset in ``out_dir``.
 
-    Any previous dataset parts in ``out_dir`` are removed first, so the
+    When the directory already holds a conversion of this exact snapshot
+    (:func:`dataset_matches`) the files are left untouched and the existing
+    manifest is returned; ``force=True`` rebuilds regardless.  Otherwise
+    any previous dataset parts in ``out_dir`` are removed first, so the
     manifest always describes exactly what the directory holds.  Returns
-    the manifest dict (also written to ``out_dir/manifest.json``).
+    the manifest dict (also written to ``out_dir/manifest.json``);
+    ``source_md5`` (the digest advertised by the exporter) is recorded in
+    it when given, so later runs can verify the snapshot cheaply.
     """
     snapshot = Path(snapshot)
     out_dir = Path(out_dir)
     progress = progress or (lambda msg: logger.info("%s", msg))
+    if not force:
+        existing = dataset_matches(snapshot, out_dir, source_md5)
+        if existing is not None:
+            progress(
+                f"{snapshot.name}: dataset up to date in {out_dir}, "
+                "skipping (--force to rebuild)"
+            )
+            return existing
     _clean_dataset(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -497,6 +574,8 @@ def convert(
         "by_year": dict(sorted(totals["by_year"].items())),
         "generated_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
     }
+    if source_md5:
+        manifest["source_md5"] = source_md5.lower()
     with open(out_dir / MANIFEST_NAME, "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=1)
     progress(
@@ -528,6 +607,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="conversion processes (default: ARSHIN_WORKERS)",
     )
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help="rebuild even if an existing dataset already matches the snapshot",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="print the conversion plan without writing anything",
@@ -556,6 +640,8 @@ def run(args: argparse.Namespace, settings: Settings | None = None) -> int:
             "workers": workers,
             "units": len(units),
             "uncompressed_bytes": sum(u.size for u in units),
+            "dataset_up_to_date": (not args.force)
+            and dataset_matches(snapshot, out_dir) is not None,
         }
         if args.json:
             print(json.dumps(plan, ensure_ascii=False))
@@ -567,10 +653,12 @@ def run(args: argparse.Namespace, settings: Settings | None = None) -> int:
                 f"units: {plan['units']}, "
                 f"uncompressed: {plan['uncompressed_bytes']:,} bytes"
             )
+            if plan["dataset_up_to_date"]:
+                print("dataset already matches the snapshot, would skip")
             print("nothing converted (--dry-run)")
         return 0
 
-    manifest = convert(snapshot, out_dir, workers)
+    manifest = convert(snapshot, out_dir, workers, force=args.force)
     if args.json:
         print(json.dumps(manifest, ensure_ascii=False))
     else:
