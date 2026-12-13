@@ -205,7 +205,11 @@ a fully loaded `arshin.poverki` (250/250).
 * Sheet **`Финал`** — one row per billing row: maximum by the tuple (a meter
   beats АИИС/test installations → valid verification → freshest date →
   designation/modification match against «Тип ПУ»/«Модель» → registry number
-  and modification for determinism).
+  and modification for determinism). The meter criterion reads `mit_title`
+  (the title the filter saw); «Наименование» shows the `grsi` title exactly as
+  on «Аршин». Rows without any hit keep the result columns empty with
+  «нет совпадений» as the reason, so the sheet has exactly as many rows as
+  the billing list.
 * Fast sheet writing = direct XML edit inside the xlsx zip (~2 s per 60k rows
   vs ~27 min with `openpyxl`); `openpyxl` stays as the reference implementation
   and for reading.
@@ -295,7 +299,8 @@ src/arshin_match/
   load.py              parquet → ClickHouse, --reset via EXCHANGE TABLES
   grsi.py              ГРСИ registry JSON API → parquet → load via EXCHANGE TABLES
   match.py             XLSX → temp table → matching query
-  xlsxwrite.py         sheets «Аршин»/«Финал» (XML edit + openpyxl reference)
+  xlsxwrite.py         generic sheet writer + «Аршин» (XML edit + openpyxl ref)
+  final.py             «Финал» sheet: one row per billing row (priority tuple)
   selftest.py          offline end-to-end check: generated 10k-row fixture → load → match
   rules.py             normalization and SQL filter fragments (see Matching rules)
   cli.py               argparse, subcommands, --json

@@ -8,11 +8,13 @@ byte-for-byte.
 Two writers share one row builder (:func:`build_arshin_rows`), so they cannot
 drift apart:
 
-* :func:`write_arshin_sheet` — the fast path: direct XML surgery inside the
-  xlsx zip (~2 s per 60k rows).  Every archive part is copied unchanged; only
-  ``xl/workbook.xml``, its rels and ``[Content_Types].xml`` are patched, the
-  stale ``xl/calcChain.xml`` is dropped (Excel rebuilds it), and the new sheet
-  part is added.  Date styles (built-in ``numFmtId`` 14 ``mm-dd-yy`` and 22
+* :func:`write_arshin_sheet` — the fast path: the generic :func:`write_sheet`
+  doing direct XML surgery inside the xlsx zip (~2 s per 60k rows), also
+  reused by :mod:`arshin_match.final` for the «Финал» sheet.  Every archive
+  part is copied unchanged; only ``xl/workbook.xml``, its rels,
+  ``[Content_Types].xml`` and ``styles.xml`` are patched, the stale
+  ``xl/calcChain.xml`` is dropped (Excel rebuilds it), and the new sheet part
+  is added.  Date styles (built-in ``numFmtId`` 14 ``mm-dd-yy`` and 22
   ``m/d/yy h:mm``) are looked up in ``styles.xml`` and appended when missing.
 * :func:`write_arshin_sheet_openpyxl` — the slow ``openpyxl`` reference used
   for cross-checking (and for reading results).
@@ -30,7 +32,7 @@ from __future__ import annotations
 import datetime as dt
 import re
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -347,8 +349,13 @@ def _cell_xml(ref: str, value: object, styles: tuple[int, int]) -> str:
     return ""
 
 
-def _sheet_xml(records: list[list[object]], styles: tuple[int, int]) -> str:
-    columns = [chr(ord("A") + i) for i in range(len(HEADERS))]
+def _sheet_xml(
+    records: list[list[object]],
+    styles: tuple[int, int],
+    headers: Sequence[str] = HEADERS,
+    widths: Sequence[int] = WIDTHS,
+) -> str:
+    columns = [chr(ord("A") + i) for i in range(len(headers))]
     parts = [
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
         '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
@@ -360,14 +367,14 @@ def _sheet_xml(records: list[list[object]], styles: tuple[int, int]) -> str:
         "<cols>"
         + "".join(
             f'<col min="{i}" max="{i}" width="{w}" customWidth="1"/>'
-            for i, w in enumerate(WIDTHS, 1)
+            for i, w in enumerate(widths, 1)
         )
         + "</cols>",
         "<sheetData>",
     ]
     parts.append(
         '<row r="1">'
-        + "".join(_c_str(f"{c}1", h) for c, h in zip(columns, HEADERS, strict=True))
+        + "".join(_c_str(f"{c}1", h) for c, h in zip(columns, headers, strict=True))
         + "</row>"
     )
     for i, values in enumerate(records):
@@ -381,28 +388,24 @@ def _sheet_xml(records: list[list[object]], styles: tuple[int, int]) -> str:
     return "".join(parts)
 
 
-def write_arshin_sheet(
+def write_sheet(
     src: Path | str,
     dst: Path | str,
-    matches: object,
+    records: list[list[object]],
     *,
-    layout: ArshinLayout = ArshinLayout(),
-    dogovor: Mapping[int, str] | None = None,
-    sheet_name: str = SHEET_NAME,
-    now: dt.datetime | None = None,
-    today: dt.date | None = None,
+    sheet_name: str,
+    headers: Sequence[str] = HEADERS,
+    widths: Sequence[int] = WIDTHS,
 ) -> dict:
-    """Append the «Аршин» sheet to a copy of ``src`` -> ``dst`` via zip XML.
+    """Append (or replace) a sheet of typed cells in a copy of ``src``.
 
-    Foreign parts are copied byte-for-byte; an existing sheet with the same
-    name is replaced.  Returns a small report dict.
+    The generic fast writer behind the «Аршин» and «Финал» sheets: foreign
+    parts are copied byte-for-byte, an existing sheet with the same name is
+    replaced.  Returns a small report dict.
     """
     src, dst = Path(src), Path(dst)
     if src.resolve() == dst.resolve():
         raise XlsxWriteError("refusing to write the result over the input file")
-    records = build_arshin_rows(
-        matches, layout=layout, dogovor=dogovor, now=now, today=today
-    )
     zin = zipfile.ZipFile(src)
     try:
         names = zin.namelist()
@@ -459,7 +462,9 @@ def write_arshin_sheet(
         skip = {"xl/calcChain.xml"}
         if removed_part:
             skip.add(removed_part)
-        sheet_xml = _sheet_xml(records, (date_style, dt_style)).encode("utf-8")
+        sheet_xml = _sheet_xml(records, (date_style, dt_style), headers, widths).encode(
+            "utf-8"
+        )
 
         with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
             for item in zin.infolist():
@@ -471,6 +476,24 @@ def write_arshin_sheet(
     finally:
         zin.close()
     return {"sheet": sheet_name, "rows": len(records), "out": str(dst)}
+
+
+def write_arshin_sheet(
+    src: Path | str,
+    dst: Path | str,
+    matches: object,
+    *,
+    layout: ArshinLayout = ArshinLayout(),
+    dogovor: Mapping[int, str] | None = None,
+    sheet_name: str = SHEET_NAME,
+    now: dt.datetime | None = None,
+    today: dt.date | None = None,
+) -> dict:
+    """Append the «Аршин» sheet to a copy of ``src`` -> ``dst`` via zip XML."""
+    records = build_arshin_rows(
+        matches, layout=layout, dogovor=dogovor, now=now, today=today
+    )
+    return write_sheet(src, dst, records, sheet_name=sheet_name)
 
 
 # -- openpyxl reference writer ---------------------------------------------------------
