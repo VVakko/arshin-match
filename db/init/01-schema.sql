@@ -48,6 +48,11 @@ CREATE TABLE IF NOT EXISTS arshin.grsi
 ENGINE = MergeTree
 ORDER BY grsi;
 
+-- Staging copy of grsi for the atomic swap (EXCHANGE TABLES) during `grsi`
+-- loads; the same pattern as poverki_new.  AS guarantees identical structure,
+-- which EXCHANGE requires.
+CREATE TABLE IF NOT EXISTS arshin.grsi_new AS arshin.grsi;
+
 -- Input meter list of a match run; run_id keeps concurrent runs apart.
 CREATE TABLE IF NOT EXISTS arshin.billing
 (

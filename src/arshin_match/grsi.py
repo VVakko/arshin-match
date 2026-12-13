@@ -18,9 +18,11 @@ backoff.  The proxy and the session cookie are the same as for the snapshot
 The artifact is ``<ARSHIN_DATA_DIR>/grsi/grsi.parquet`` (three String
 columns) plus ``manifest.json`` (row count, schema version, date).
 Duplicate registry numbers are collapsed deterministically: the record with
-the smallest «Номер записи» wins.  Loading into ClickHouse (staging +
-``EXCHANGE TABLES``) is the next step of the plan; ``--no-load`` is already
-accepted so the command line does not change when it lands.
+the smallest «Номер записи» wins.  Unless ``--no-load`` is given, the
+dataset is loaded into ``arshin.grsi`` through the staging table
+``grsi_new`` — ``DROP`` + ``CREATE ... AS grsi``, ``INSERT ... FORMAT
+Parquet``, a row-count check against the manifest and ``EXCHANGE TABLES``:
+the same atomic pattern as ``load --reset``.
 
 This module is importable and runnable standalone
 (``python -m arshin_match.grsi``); the CLI subcommand ``arshin-match grsi``
@@ -36,7 +38,7 @@ import logging
 import random
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,8 +46,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import requests
 
+from .ch import ClickHouseClient
 from .config import Settings, load_settings
 from .download import build_session
+from .load import count_rows, ensure_schema
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +62,10 @@ SCHEMA_VERSION = 1
 OUT_SUBDIR = "grsi"
 PARQUET_NAME = "grsi.parquet"
 MANIFEST_NAME = "manifest.json"
+
+# main and staging tables of the registry reference (db/init/01-schema.sql)
+TABLE = "grsi"
+STAGING_TABLE = "grsi_new"
 
 # property names of the registry API (display titles in comments)
 FIELD_GRSI = "foei:NumberSI"  # «Номер в госреестре»
@@ -284,6 +292,75 @@ class GrsiExporter:
         return manifest
 
 
+# -- loading -----------------------------------------------------------------------
+
+
+def load_registry(
+    client: ClickHouseClient,
+    parquet_path: Path,
+    expected_rows: int,
+    *,
+    table: str = TABLE,
+    staging: str = STAGING_TABLE,
+    progress: Callable[[str], None] | None = None,
+) -> dict:
+    """Atomically load ``grsi.parquet`` into ``database.grsi``.
+
+    The parquet file goes into the staging table — dropped and recreated with
+    ``CREATE ... AS <table>``, so an interrupted run cannot leave partial data
+    behind — the row count is checked against the manifest, and only then
+    ``EXCHANGE TABLES`` swaps staging and main; the old reference stays in
+    staging as an implicit rollback until the next load.  ``TRUNCATE`` is
+    deliberately not used: it needs a privilege outside the grant contract
+    (AGENTS.md).  Returns a report dict.
+    """
+    if not isinstance(expected_rows, int) or expected_rows < 0:
+        raise GrsiError("manifest has no valid 'rows' count")
+    parquet_path = Path(parquet_path)
+    if not parquet_path.is_file():
+        raise GrsiError(
+            f"{parquet_path} not found (run the command without --skip-download first)"
+        )
+    progress = progress or (lambda msg: logger.info("%s", msg))
+    database = client.settings.db
+    ensure_schema(client)  # idempotent; creates grsi_new on older databases
+    if not client.has_table(table, database):
+        raise GrsiError(
+            f"{database}.{table} does not exist (apply db/init/01-schema.sql first)"
+        )
+
+    client.query(f"DROP TABLE IF EXISTS {database}.{staging}")
+    client.query(f"CREATE TABLE {database}.{staging} AS {database}.{table}")
+    progress(f"{database}.{staging}: inserting {parquet_path.name}")
+    with open(parquet_path, "rb") as fh:
+        client.insert_parquet(staging, fh)
+
+    rows_loaded = count_rows(client, staging)
+    if rows_loaded != expected_rows:
+        raise GrsiError(
+            f"{database}.{staging}: loaded {rows_loaded:,} row(s), "
+            f"expected {expected_rows:,} (manifest) — main table untouched"
+        )
+    rows_before = count_rows(client, table)
+    client.query(f"EXCHANGE TABLES {database}.{table} AND {database}.{staging}")
+    progress(
+        f"{database}: exchanged {table} <-> {staging} "
+        f"({rows_before:,} -> {rows_loaded:,} row(s))"
+    )
+    return {
+        "database": database,
+        "table": table,
+        "staging": staging,
+        "manifest_rows": expected_rows,
+        "rows_before": rows_before,
+        "rows_loaded": rows_loaded,
+        "exchanged": True,
+    }
+
+
+# -- CLI ---------------------------------------------------------------------------
+
+
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     """Flags of ``arshin-match grsi`` (mounted by ``cli.py``)."""
     parser.add_argument(
@@ -315,6 +392,7 @@ def run(
     args: argparse.Namespace,
     settings: Settings | None = None,
     session: requests.Session | None = None,
+    client: ClickHouseClient | None = None,
 ) -> int:
     """Execute ``arshin-match grsi``; return the process exit code."""
     settings = settings or load_settings()
@@ -351,10 +429,13 @@ def run(
     else:
         manifest = GrsiExporter(settings, session).export(out_dir)
 
-    if args.no_load:
-        load_note = "skipped (--no-load)"
-    else:
-        load_note = "not wired yet (the staging load is the next step of the plan)"
+    load_report = None
+    if not args.no_load:
+        load_report = load_registry(
+            client or ClickHouseClient(settings),
+            out_dir / PARQUET_NAME,
+            manifest.get("rows"),
+        )
     if args.json:
         print(
             json.dumps(
@@ -362,14 +443,23 @@ def run(
                     "out": str(out_dir),
                     "rows": manifest.get("rows"),
                     "manifest": manifest,
-                    "load": load_note,
+                    "load": load_report
+                    if load_report is not None
+                    else "skipped (--no-load)",
                 },
                 ensure_ascii=False,
             )
         )
     else:
         print(f"grsi: {manifest.get('rows', '?')} rows -> {out_dir / PARQUET_NAME}")
-        print(f"load: {load_note}")
+        if load_report is None:
+            print("load: skipped (--no-load)")
+        else:
+            print(
+                f"load: {load_report['rows_loaded']:,} row(s) -> "
+                f"{load_report['database']}.{load_report['table']} "
+                f"(exchanged via {load_report['staging']})"
+            )
     return 0
 
 

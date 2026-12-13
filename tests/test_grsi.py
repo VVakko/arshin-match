@@ -1,12 +1,17 @@
-"""Tests for the ГРСИ registry export (no network).
+"""Tests for the ГРСИ registry export and load.
 
 The fixture ``grsi-page.json.gz`` is a real first page of the registry API
 (``pageSize=500``), gzipped.  Page walking runs against a fake session that
-serves synthetic pages built from parsed fixture records.
+serves synthetic pages built from parsed fixture records.  The staging load
+is unit-tested against a fake client (statement order, manifest check,
+exchange) and end-to-end with the ``db`` marker on scratch tables
+(``grsi_matchtest``/``grsi_new_matchtest`` — the DB user may only create
+tables inside ``ARSHIN_DB``, so no scratch database).
 """
 
 import argparse
 import gzip
+import io
 import json
 from pathlib import Path
 
@@ -15,18 +20,21 @@ import pytest
 import requests
 
 from arshin_match import grsi
+from arshin_match.ch import ClickHouseClient
 from arshin_match.config import load_settings
 from arshin_match.grsi import (
     GrsiError,
     GrsiExporter,
     GrsiRecord,
     dedupe,
+    load_registry,
     page_count,
     parse_page,
     read_manifest,
     run,
     write_dataset,
 )
+from arshin_match.load import DEFAULT_SCHEMA_FILE, ensure_schema, schema_statements
 
 FIXTURE = Path(__file__).parent / "fixtures" / "grsi-page.json.gz"
 
@@ -245,6 +253,86 @@ def test_write_dataset_roundtrip(tmp_path):
     assert read_manifest(tmp_path / "missing") is None
 
 
+# -- staging load (fake client) ------------------------------------------------------
+
+
+class FakeDbClient:
+    """Stands in for ClickHouseClient; records SQL and answers row counts."""
+
+    def __init__(self, staging_rows: int, main_rows: int = 0):
+        self.settings = load_settings(environ={"ARSHIN_CH_URL": "http://db.test:8123/"})
+        self.staging_rows = staging_rows
+        self.main_rows = main_rows
+        self.queries: list[str] = []
+        self.inserts: list[tuple[str, bytes]] = []
+
+    def query(self, sql, fmt=None):
+        self.queries.append(sql)
+        if sql == "SELECT count() FROM arshin.grsi_new":
+            return str(self.staging_rows).encode()
+        if sql == "SELECT count() FROM arshin.grsi":
+            return str(self.main_rows).encode()
+        return b""
+
+    def has_table(self, table, database=None):
+        return True
+
+    def insert_parquet(self, table, source):
+        self.inserts.append((table, source.read()))
+
+
+def test_schema_file_declares_grsi_new():
+    statements = schema_statements("arshin", DEFAULT_SCHEMA_FILE)
+    assert "CREATE TABLE IF NOT EXISTS arshin.grsi_new AS arshin.grsi" in statements
+
+
+def test_load_registry_staging_then_exchange(tmp_path):
+    out = tmp_path / "grsi"
+    write_dataset([rec("1-1", 1), rec("2-2", 2)], out, registry_total=2, fetched=2)
+    client = FakeDbClient(staging_rows=2, main_rows=99)
+    report = load_registry(client, out / "grsi.parquet", 2, progress=lambda msg: None)
+    assert report["rows_before"] == 99
+    assert report["rows_loaded"] == 2
+    assert report["manifest_rows"] == 2
+    assert report["exchanged"] is True
+    assert client.inserts[0][0] == "grsi_new"
+    assert pq.read_table(io.BytesIO(client.inserts[0][1])).num_rows == 2
+    ddl = [
+        q
+        for q in client.queries
+        if q.startswith(("DROP", "CREATE TABLE arshin.", "EXCHANGE"))
+    ]
+    assert ddl == [
+        "DROP TABLE IF EXISTS arshin.grsi_new",
+        "CREATE TABLE arshin.grsi_new AS arshin.grsi",
+        "EXCHANGE TABLES arshin.grsi AND arshin.grsi_new",
+    ]
+
+
+def test_load_registry_manifest_mismatch_blocks_exchange(tmp_path):
+    out = tmp_path / "grsi"
+    write_dataset([rec("1-1", 1)], out, registry_total=1, fetched=1)
+    client = FakeDbClient(staging_rows=1)
+    with pytest.raises(GrsiError, match="loaded 1 row\\(s\\), expected 2"):
+        load_registry(client, out / "grsi.parquet", 2, progress=lambda msg: None)
+    assert not any(q.startswith("EXCHANGE") for q in client.queries)
+
+
+def test_load_registry_rejects_bad_manifest_rows(tmp_path):
+    out = tmp_path / "grsi"
+    write_dataset([rec("1-1", 1)], out, registry_total=1, fetched=1)
+    client = FakeDbClient(staging_rows=1)
+    with pytest.raises(GrsiError, match="no valid 'rows'"):
+        load_registry(client, out / "grsi.parquet", None, progress=lambda msg: None)
+
+
+def test_load_registry_requires_parquet_file(tmp_path):
+    with pytest.raises(GrsiError, match="not found"):
+        load_registry(
+            FakeDbClient(0), tmp_path / "missing.parquet", 0, progress=lambda m: None
+        )
+
+
 # -- run() --------------------------------------------------------------------------
 
 
@@ -296,14 +384,104 @@ def test_run_skip_download_reuses_dataset(settings, tmp_path, capsys):
     assert report["load"] == "skipped (--no-load)"
 
 
-def test_run_downloads_and_notes_pending_load(settings, tmp_path, capsys):
+def test_run_downloads_and_loads(settings, tmp_path, capsys):
     pages = {1: make_page(2, [rec("1-1", 1), rec("2-2", 2)])}
-    code = run(make_args(json=True), settings, FakeApiSession(pages))
+    client = FakeDbClient(staging_rows=2)
+    code = run(make_args(json=True), settings, FakeApiSession(pages), client)
     assert code == 0
     report = json.loads(capsys.readouterr().out)
     assert report["rows"] == 2
-    assert "not wired yet" in report["load"]
+    assert report["load"]["exchanged"] is True
+    assert report["load"]["rows_loaded"] == 2
     assert (settings.data_dir / "grsi" / "grsi.parquet").is_file()
+
+
+def test_run_no_load_never_builds_a_db_client(settings, monkeypatch):
+    def explode(*args, **kwargs):
+        raise AssertionError("--no-load must not touch ClickHouse")
+
+    monkeypatch.setattr(grsi, "ClickHouseClient", explode)
+    pages = {1: make_page(2, [rec("1-1", 1), rec("2-2", 2)])}
+    code = run(make_args(no_load=True), settings, FakeApiSession(pages))
+    assert code == 0
+
+
+# -- live ClickHouse (manual: make test-db) -------------------------------------------
+
+SCRATCH_MAIN = "grsi_matchtest"
+SCRATCH_STAGING = "grsi_new_matchtest"
+
+
+@pytest.fixture
+def db_client():
+    """Client on the configured DB with scratch clones of grsi and grsi_new."""
+    client = ClickHouseClient(load_settings())
+    ensure_schema(client)
+    db = client.settings.db
+    for scratch in (SCRATCH_MAIN, SCRATCH_STAGING):
+        client.query(f"DROP TABLE IF EXISTS {db}.{scratch}")
+        client.query(f"CREATE TABLE {db}.{scratch} AS {db}.grsi")
+    try:
+        yield client
+    finally:
+        for scratch in (SCRATCH_MAIN, SCRATCH_STAGING):
+            client.query(f"DROP TABLE IF EXISTS {db}.{scratch}")
+
+
+def scratch_count(client, table):
+    db = client.settings.db
+    return int(client.query(f"SELECT count() FROM {db}.{table}").strip())
+
+
+@pytest.mark.db
+def test_load_registry_exchange_on_scratch_tables(db_client, tmp_path):
+    out = tmp_path / "grsi"
+    records = [rec("79430-20", 1, "Счетчик СЭТ"), rec("83258-21", 2)]
+    write_dataset(records, out, registry_total=2, fetched=2)
+    report = load_registry(
+        db_client,
+        out / "grsi.parquet",
+        2,
+        table=SCRATCH_MAIN,
+        staging=SCRATCH_STAGING,
+        progress=lambda msg: None,
+    )
+    assert report["rows_before"] == 0
+    assert report["rows_loaded"] == 2
+    db = db_client.settings.db
+    rows = (
+        db_client.query(
+            f"SELECT grsi, title, maker FROM {db}.{SCRATCH_MAIN} ORDER BY grsi "
+            "FORMAT TSV"
+        )
+        .decode()
+        .splitlines()
+    )
+    assert rows == [
+        "79430-20\tСчетчик СЭТ\tmaker 79430-20",
+        "83258-21\tСчетчик 83258-21\tmaker 83258-21",
+    ]
+    # after the swap the staging table holds the old (empty) main content
+    assert scratch_count(db_client, SCRATCH_STAGING) == 0
+
+
+@pytest.mark.db
+def test_load_registry_mismatch_keeps_main_untouched(db_client, tmp_path):
+    db_client.insert_csv(
+        SCRATCH_MAIN, "1-1,старые данные,старый изготовитель\n".encode()
+    )
+    out = tmp_path / "grsi"
+    write_dataset([rec("79430-20", 1)], out, registry_total=1, fetched=1)
+    with pytest.raises(GrsiError, match="expected 99"):
+        load_registry(
+            db_client,
+            out / "grsi.parquet",
+            99,
+            table=SCRATCH_MAIN,
+            staging=SCRATCH_STAGING,
+            progress=lambda msg: None,
+        )
+    assert scratch_count(db_client, SCRATCH_MAIN) == 1  # no exchange happened
 
 
 # -- live check (manual: make test-internet) ----------------------------------------

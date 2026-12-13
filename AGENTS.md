@@ -129,6 +129,8 @@ Skip indexes: `minmax` on `valid_date`, `set(0)` on `mit_number`.
   list; `run_id` keeps concurrent runs from interfering.
 * `arshin.poverki_new` — exact copy of `poverki` for the atomic swap
   (`EXCHANGE TABLES`) during `--reset` loads.
+* `arshin.grsi_new` — staging copy of `grsi` for the atomic swap
+  (`EXCHANGE TABLES`) during `grsi` loads.
 * Views `electro` (the filter below) and `last_poverka` (`argMax` per
   `mi_number, mit_number`).
 
