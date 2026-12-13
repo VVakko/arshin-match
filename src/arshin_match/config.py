@@ -22,6 +22,7 @@ DEFAULT_CH_USER = "arshin"
 DEFAULT_DB = "arshin"
 DEFAULT_DATA_DIR = "./data"
 DEFAULT_EXPORTER_URL = "https://fgis.gost.ru/fundmetrology/exporter/poverki/"
+DEFAULT_GRSI_URL = "https://fgis.gost.ru/fundmetrology/api/registry/4/data"
 DEFAULT_HTTP_TIMEOUT = 60.0
 MAX_DEFAULT_WORKERS = 12
 
@@ -50,6 +51,7 @@ class Settings:
     proxy: str
     cookie: str
     exporter_url: str
+    grsi_url: str
     http_timeout: float
 
     def __repr__(self) -> str:
@@ -146,6 +148,7 @@ def load_settings(
         exporter_url=_http_url(
             "ARSHIN_EXPORTER_URL", get("ARSHIN_EXPORTER_URL", DEFAULT_EXPORTER_URL)
         ),
+        grsi_url=_http_url("ARSHIN_GRSI_URL", get("ARSHIN_GRSI_URL", DEFAULT_GRSI_URL)),
         http_timeout=_positive_float(
             "ARSHIN_HTTP_TIMEOUT", get("ARSHIN_HTTP_TIMEOUT", str(DEFAULT_HTTP_TIMEOUT))
         ),

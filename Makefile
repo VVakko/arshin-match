@@ -37,14 +37,17 @@ help: ## Show this help
 # ---------------------------------------------------------------------------
 .PHONY: install
 install: $(VENV) ## Create .venv and install runtime and dev dependencies
+	@test -f .env || cp .env.example .env
 
 # Re-sync whenever the dependency declaration or the lockfile changes.
 $(VENV): pyproject.toml uv.lock
 	$(UV) sync --group dev
 	@touch $(VENV)
 
-.env: .env.example
-	cp .env.example .env
+# .env is user-owned and must never be overwritten: `-include .env` above
+# makes make regenerate any included file that has a rule, so a
+# `.env: .env.example` rule would `cp` over the user's live file whenever
+# .env.example is newer.  Seeding happens in `install` only when absent.
 
 # ---------------------------------------------------------------------------
 # Install System dependencies

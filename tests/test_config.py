@@ -23,6 +23,7 @@ def test_defaults_without_environment():
     assert s.proxy == ""
     assert s.cookie == ""
     assert s.exporter_url == "https://fgis.gost.ru/fundmetrology/exporter/poverki/"
+    assert s.grsi_url == "https://fgis.gost.ru/fundmetrology/api/registry/4/data"
     assert s.http_timeout == 60.0
 
 
@@ -42,6 +43,7 @@ def test_environment_overrides():
             "ARSHIN_PROXY": "http://proxy:8888",
             "ARSHIN_COOKIE": "session-cookie=abc",
             "ARSHIN_EXPORTER_URL": "https://example.test/export/",
+            "ARSHIN_GRSI_URL": "https://example.test/api/registry/4/data",
             "ARSHIN_HTTP_TIMEOUT": "120",
         }
     )
@@ -54,6 +56,7 @@ def test_environment_overrides():
     assert s.proxy == "http://proxy:8888"
     assert s.cookie == "session-cookie=abc"
     assert s.exporter_url == "https://example.test/export/"
+    assert s.grsi_url == "https://example.test/api/registry/4/data"
     assert s.http_timeout == 120.0
 
 

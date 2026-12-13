@@ -36,6 +36,16 @@ monthly rebuild, no delta loading.
   justification and re-measurement against the reference.
 * **No paths or passwords in code.** Configuration comes only from environment
   variables / `.env`.
+* **Never create, edit or overwrite `.env` files.** They are user-owned and hold
+  the user's live edits (passwords, proxy, cookie); an agent rewriting them
+  destroys that work. When a configuration variable is added or changed, fix
+  only `.env.example` and tell the user which lines to add or adjust in their
+  own `.env`. Passing a variable through the command environment
+  (`VAR=... pytest …`) is fine; writing the file is not. Verified pitfall:
+  `-include .env` in the `Makefile` makes GNU make regenerate `.env` through
+  any rule it has, so a `.env: .env.example` auto-copy rule silently `cp`'s
+  over the user's file the moment `.env.example` is newer — such a rule is
+  forbidden; `make install` seeds `.env` only when it is absent.
 * The input XLSX is never modified: results go to a new file, foreign sheets
   and table objects are preserved byte-for-byte.
 

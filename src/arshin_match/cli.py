@@ -47,6 +47,11 @@ SUBCOMMANDS = (
         "convert the snapshot to a parquet dataset",
     ),
     ("load", "arshin_match.load", "load the parquet dataset into ClickHouse"),
+    (
+        "grsi",
+        "arshin_match.grsi",
+        "download the GRSI registry reference (grsi, title, maker)",
+    ),
     ("match", "arshin_match.match", "match a billing XLSX against the database"),
     (
         "update",

@@ -1,0 +1,395 @@
+"""Download the ГРСИ registry (ФГИС «Аршин» registry №4) as a parquet dataset.
+
+The registry reference ``grsi, title, maker`` feeds the «Наименование» and
+«Производитель» columns of the result sheets (``arshin.grsi``).  The source
+is the registry's own JSON API::
+
+    GET {ARSHIN_GRSI_URL}?pageNumber=N&pageSize=500
+
+The answer is JSON ``result.items[]``; every record carries ``properties[]``
+with ``name``/``title``/``value``, of which «Номер в госреестре»,
+«Наименование СИ» and «Изготовитель» are kept.  Errors arrive with HTTP 200:
+the real status is the ``status`` field of the body.  The WAF throttles
+request bursts (HTTP 403 + ``Request ID`` for minutes), so pages are read
+one at a time with a pause between them and retries with exponential
+backoff.  The proxy and the session cookie are the same as for the snapshot
+(``ARSHIN_PROXY``, ``ARSHIN_COOKIE``).
+
+The artifact is ``<ARSHIN_DATA_DIR>/grsi/grsi.parquet`` (three String
+columns) plus ``manifest.json`` (row count, schema version, date).
+Duplicate registry numbers are collapsed deterministically: the record with
+the smallest «Номер записи» wins.  Loading into ClickHouse (staging +
+``EXCHANGE TABLES``) is the next step of the plan; ``--no-load`` is already
+accepted so the command line does not change when it lands.
+
+This module is importable and runnable standalone
+(``python -m arshin_match.grsi``); the CLI subcommand ``arshin-match grsi``
+mounts :func:`add_arguments` and :func:`run`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import logging
+import random
+import sys
+import time
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import requests
+
+from .config import Settings, load_settings
+from .download import build_session
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_PAGE_SIZE = 500
+DEFAULT_MAX_RETRIES = 6
+DEFAULT_RETRY_BACKOFF = 3.0  # seconds, doubled per attempt
+DEFAULT_PAGE_PAUSE = 0.7  # seconds between pages (the WAF dislikes bursts)
+DEFAULT_PAGE_TIMEOUT = 120.0  # seconds per page request
+SCHEMA_VERSION = 1
+OUT_SUBDIR = "grsi"
+PARQUET_NAME = "grsi.parquet"
+MANIFEST_NAME = "manifest.json"
+
+# property names of the registry API (display titles in comments)
+FIELD_GRSI = "foei:NumberSI"  # «Номер в госреестре»
+FIELD_TITLE = "foei:NameSI"  # «Наименование СИ»
+FIELD_MAKER = "foei:ManufacturerTotalSI"  # «Изготовитель»
+FIELD_RECORD = "foei:number"  # «Номер записи»
+
+
+class GrsiError(RuntimeError):
+    """The registry API could not be read or returned an error status."""
+
+
+@dataclass(frozen=True)
+class GrsiRecord:
+    """One registry row plus the record number used for deduplication."""
+
+    grsi: str
+    title: str
+    maker: str
+    record_no: int
+
+
+@dataclass(frozen=True)
+class Page:
+    """One API page: the total registry size and its parsed records."""
+
+    total: int
+    records: list[GrsiRecord]
+
+
+def _property_values(item: dict) -> dict[str, str]:
+    """Map every property of a record to its stripped string value by name."""
+    values: dict[str, str] = {}
+    for prop in item.get("properties") or []:
+        value = prop.get("value")
+        if isinstance(value, list):
+            value = ", ".join(str(v) for v in value)
+        values[str(prop.get("name"))] = "" if value is None else str(value).strip()
+    return values
+
+
+def _record_from_item(item: dict) -> GrsiRecord | None:
+    """Build a record from one API item; ``None`` without a registry number."""
+    values = _property_values(item)
+    grsi = values.get(FIELD_GRSI, "")
+    if not grsi:
+        return None  # an entry without a registry number identifies nothing
+    try:
+        record_no = int(values.get(FIELD_RECORD) or 0)
+    except ValueError:
+        record_no = 0
+    return GrsiRecord(
+        grsi=grsi,
+        title=values.get(FIELD_TITLE, ""),
+        maker=values.get(FIELD_MAKER, ""),
+        record_no=record_no,
+    )
+
+
+def parse_page(text: str) -> Page:
+    """Parse one API page; the real status is in the JSON body, not the HTTP code."""
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise GrsiError(f"registry API returned no JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise GrsiError("registry API returned unexpected JSON (no object)")
+    status = data.get("status")
+    if status != 200:
+        message = data.get("message") or "no message"
+        raise GrsiError(f"registry API status {status}: {message}")
+    result = data.get("result") or {}
+    try:
+        total = int(result.get("totalCount") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    records = [
+        record
+        for item in result.get("items") or []
+        if (record := _record_from_item(item)) is not None
+    ]
+    return Page(total=total, records=records)
+
+
+def page_count(total: int, page_size: int = DEFAULT_PAGE_SIZE) -> int:
+    """Number of pages needed to walk ``total`` records at ``page_size``."""
+    if total < 0:
+        raise ValueError("total must be >= 0")
+    if page_size < 1:
+        raise ValueError("page_size must be >= 1")
+    return -(-total // page_size)
+
+
+def dedupe(records: Iterable[GrsiRecord]) -> list[GrsiRecord]:
+    """One row per registry number: the smallest «Номер записи» wins.
+
+    The output is sorted by registry number, so repeated runs over the same
+    pages produce byte-identical datasets.
+    """
+    best: dict[str, GrsiRecord] = {}
+    for record in records:
+        current = best.get(record.grsi)
+        if current is None or record.record_no < current.record_no:
+            best[record.grsi] = record
+    return sorted(best.values(), key=lambda r: r.grsi)
+
+
+def read_manifest(out_dir: Path) -> dict | None:
+    """Load ``out_dir/manifest.json``; ``None`` when absent or unreadable."""
+    try:
+        with open(Path(out_dir) / MANIFEST_NAME, encoding="utf-8") as f:
+            manifest = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return manifest if isinstance(manifest, dict) else None
+
+
+def write_dataset(
+    records: list[GrsiRecord], out_dir: Path, *, registry_total: int, fetched: int
+) -> dict:
+    """Write ``grsi.parquet`` (typed String columns) and ``manifest.json``."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    table = pa.table(
+        {
+            "grsi": pa.array([r.grsi for r in records], pa.string()),
+            "title": pa.array([r.title for r in records], pa.string()),
+            "maker": pa.array([r.maker for r in records], pa.string()),
+        }
+    )
+    parquet_path = out_dir / PARQUET_NAME
+    tmp = parquet_path.with_name(parquet_path.name + ".tmp")
+    pq.write_table(table, tmp)
+    tmp.rename(parquet_path)
+    manifest = {
+        "schema_version": SCHEMA_VERSION,
+        "registry_total": registry_total,
+        "fetched": fetched,
+        "rows": len(records),
+        "generated_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+    }
+    with open(out_dir / MANIFEST_NAME, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=1)
+    return manifest
+
+
+class GrsiExporter:
+    """Page-by-page walker of the registry API with WAF-friendly pacing."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        session: requests.Session | None = None,
+        *,
+        page_size: int = DEFAULT_PAGE_SIZE,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        retry_backoff: float = DEFAULT_RETRY_BACKOFF,
+        page_pause: float = DEFAULT_PAGE_PAUSE,
+        timeout: float = DEFAULT_PAGE_TIMEOUT,
+        progress=None,
+    ) -> None:
+        self.settings = settings
+        self._session = session or build_session(settings)
+        self.page_size = page_size
+        self.max_retries = max_retries
+        self.retry_backoff = retry_backoff
+        self.page_pause = page_pause
+        self.timeout = timeout
+        self.progress = progress or (lambda msg: logger.info("%s", msg))
+
+    def fetch_page(self, page_number: int) -> Page:
+        """Fetch one page with retries and exponential backoff."""
+        params = {"pageNumber": page_number, "pageSize": self.page_size}
+        last_exc: Exception | None = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                response = self._session.get(
+                    self.settings.grsi_url, params=params, timeout=self.timeout
+                )
+                if response.status_code != 200:
+                    raise GrsiError(f"HTTP {response.status_code}")
+                return parse_page(response.text)
+            except (requests.RequestException, GrsiError) as exc:
+                last_exc = exc
+                logger.warning(
+                    "page %d attempt %d/%d failed: %s",
+                    page_number,
+                    attempt,
+                    self.max_retries,
+                    exc,
+                )
+                if attempt < self.max_retries:
+                    # exponential backoff with a small jitter, the WAF
+                    # punishes bursts for minutes (403 + Request ID)
+                    delay = self.retry_backoff * 2 ** (attempt - 1)
+                    time.sleep(delay * (1 + random.random() * 0.25))
+        raise GrsiError(
+            f"page {page_number} failed after {self.max_retries} attempts: {last_exc}"
+        )
+
+    def export(self, out_dir: Path) -> dict:
+        """Walk every page, deduplicate and write the dataset; return manifest."""
+        first = self.fetch_page(1)
+        if first.total < 1 or not first.records:
+            raise GrsiError("registry API returned no records")
+        pages = page_count(first.total, self.page_size)
+        self.progress(
+            f"registry: {first.total:,} records, {pages} page(s) of {self.page_size}"
+        )
+        records = list(first.records)
+        for page_number in range(2, pages + 1):
+            time.sleep(self.page_pause)
+            records.extend(self.fetch_page(page_number).records)
+            self.progress(f"pages: {page_number}/{pages}, records: {len(records):,}")
+        unique = dedupe(records)
+        manifest = write_dataset(
+            unique, out_dir, registry_total=first.total, fetched=len(records)
+        )
+        self.progress(
+            f"done: {manifest['rows']:,} rows "
+            f"({manifest['fetched'] - manifest['rows']} duplicate(s) dropped), "
+            "manifest written"
+        )
+        return manifest
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """Flags of ``arshin-match grsi`` (mounted by ``cli.py``)."""
+    parser.add_argument(
+        "--out",
+        metavar="DIR",
+        help=f"output directory (default: <ARSHIN_DATA_DIR>/{OUT_SUBDIR})",
+    )
+    parser.add_argument(
+        "--skip-download",
+        action="store_true",
+        help="reuse the existing parquet dataset instead of calling the API",
+    )
+    parser.add_argument(
+        "--no-load",
+        action="store_true",
+        help="do not load the dataset into ClickHouse",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the download plan without fetching anything",
+    )
+    parser.add_argument(
+        "--json", action="store_true", help="machine-readable report on stdout"
+    )
+
+
+def run(
+    args: argparse.Namespace,
+    settings: Settings | None = None,
+    session: requests.Session | None = None,
+) -> int:
+    """Execute ``arshin-match grsi``; return the process exit code."""
+    settings = settings or load_settings()
+    out_dir = (
+        Path(args.out).expanduser() if args.out else settings.data_dir / OUT_SUBDIR
+    )
+    if args.dry_run:
+        plan = {
+            "url": settings.grsi_url,
+            "page_size": DEFAULT_PAGE_SIZE,
+            "pages": "ceil(totalCount / page_size), known after page 1",
+            "out": str(out_dir),
+            "artifacts": [PARQUET_NAME, MANIFEST_NAME],
+            "load": "skipped (--dry-run)",
+        }
+        if args.json:
+            print(json.dumps(plan, ensure_ascii=False))
+        else:
+            print(f"registry API: {plan['url']}")
+            print(f"page size: {plan['page_size']} ({plan['pages']})")
+            print(f"out dir: {out_dir}")
+            print(f"artifacts: {', '.join(plan['artifacts'])}")
+            print("load: skipped (--dry-run)")
+            print("plan: nothing fetched (--dry-run)")
+        return 0
+
+    if args.skip_download:
+        manifest = read_manifest(out_dir)
+        if manifest is None or not (out_dir / PARQUET_NAME).is_file():
+            raise GrsiError(
+                f"--skip-download: no dataset in {out_dir} "
+                "(run the command without --skip-download first)"
+            )
+    else:
+        manifest = GrsiExporter(settings, session).export(out_dir)
+
+    if args.no_load:
+        load_note = "skipped (--no-load)"
+    else:
+        load_note = "not wired yet (the staging load is the next step of the plan)"
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "out": str(out_dir),
+                    "rows": manifest.get("rows"),
+                    "manifest": manifest,
+                    "load": load_note,
+                },
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(f"grsi: {manifest.get('rows', '?')} rows -> {out_dir / PARQUET_NAME}")
+        print(f"load: {load_note}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Standalone entry point (``python -m arshin_match.grsi``)."""
+    parser = argparse.ArgumentParser(
+        prog="arshin-match grsi",
+        description="Download the GRSI registry reference (FGIS Arshin registry 4).",
+    )
+    add_arguments(parser)
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stderr
+    )
+    try:
+        return run(args)
+    except (GrsiError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
