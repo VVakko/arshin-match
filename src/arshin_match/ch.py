@@ -140,3 +140,18 @@ class ClickHouseClient:
             query=f"INSERT INTO {db}.{name} FORMAT Parquet",
             data=source,
         )
+
+    def insert_csv(self, table: str, data: bytes) -> None:
+        """Upload CSV bytes into ``database.table`` (INSERT ... FORMAT CSV).
+
+        Used by ``match`` to load the billing list into ``arshin.billing``;
+        the caller builds the CSV so quoting is identical in tests and in
+        production.
+        """
+        db = _check_ident("database", self.settings.db)
+        name = _check_ident("table", table)
+        self._request(
+            "POST",
+            query=f"INSERT INTO {db}.{name} FORMAT CSV",
+            data=data,
+        )
