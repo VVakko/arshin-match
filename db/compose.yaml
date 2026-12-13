@@ -36,8 +36,6 @@ services:
       - ./config/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro
       - ./config/users.d/arshin.xml:/etc/clickhouse-server/users.d/arshin.xml:ro
       - ./init:/docker-entrypoint-initdb.d:ro
-      # Parquet snapshots are dropped here; user_files_path points at /data.
-      - ./dumps:/data:rw
 
     ulimits:
       nofile:

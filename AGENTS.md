@@ -49,9 +49,10 @@ Two independent services:
 
 The DB user needs `SELECT`/`INSERT` over HTTP plus `CREATE`, `INSERT`, `DROP`
 and `EXCHANGE` in the single `arshin` database. No SSH, no filesystem access on
-the DB server, no native client. `INTO OUTFILE` is not usable if
-`user_files_path` is mounted read-only; stream results as `FORMAT Parquet`
-instead.
+the DB server, no native client — and no user-files mount either: the service
+exposes no directory for `file()`/`INTO OUTFILE` (the user lacks the `FILE`
+privilege anyway), so all bulk data goes in via `INSERT ... FORMAT Parquet`
+and all results come out as `FORMAT Parquet`.
 
 | operation | request |
 |---|---|

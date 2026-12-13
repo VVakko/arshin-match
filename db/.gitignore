@@ -7,5 +7,3 @@ data/*
 !data/.gitkeep
 logs/*
 !logs/.gitkeep
-dumps/*
-!dumps/.gitkeep

@@ -1,10 +1,6 @@
 <?xml version="1.0"?>
 <clickhouse>
-    <!-- Parquet snapshots are dropped into ./dumps (mounted at /data);
-         the file() table function reads paths relative to this directory. -->
-    <user_files_path>/data</user_files_path>
     <max_concurrent_queries>16</max_concurrent_queries>
-
     <timezone>Europe/Moscow</timezone>
 
     <!-- 2 GiB mark cache: point lookups by serial number over ~582M rows. -->
