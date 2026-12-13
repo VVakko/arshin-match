@@ -135,6 +135,15 @@ when the manifest already matches the snapshot (schema version, file name,
 `source_bytes`, and the recorded `source_md5` when present); `--force`
 rebuilds regardless.
 
+### Test data
+
+`data/sample.xlsx` — versioned billing sample (real data, no personal data,
+committed via a `.gitignore` exception): sheet `Лист1`, 250 rows, columns
+`Номер строки, Серийный номер, Тип ПУ, Модель`; 250 unique serials after
+normalization, covering new and old type designations (И672 — the `ФАЗ` filter
+branch). Invariant for `match`/`selftest`: all 250 serials are expected to hit
+a fully loaded `arshin.poverki` (250/250).
+
 ## Matching rules (calibrated — change only with justification)
 
 1. **Key = normalized serial number.**

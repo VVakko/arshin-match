@@ -43,6 +43,8 @@ instance/
 # Data files (keep directory, ignore contents)
 data/*
 !data/.gitkeep
+# Versioned test fixture: billing sample (no personal data)
+!data/sample.xlsx
 
 # Configuration (secrets)
 .env
