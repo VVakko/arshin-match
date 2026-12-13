@@ -217,7 +217,14 @@ Data and Excel:
   number in the title (`79430-20/Счетчик …`); spellings like «Электросчетчики…»,
   «счетчик эл.энергии…» exist — a prefix test "starts with Счетчики" loses them;
 * `fgis.gost.ru` does not serve TLS from outside Russia — an RF proxy is
-  required; download in chunks with retries, the session cookie may expire.
+  required; download in chunks with retries, the session cookie may expire;
+* the exporter WAF throttles request bursts (HTTP 403 `Forbidden` + `Request ID`
+  for minutes after repeated hits) — keep the file list to one `manifest.json`
+  request and do not re-poll it in a loop;
+* a shell-exported `https_proxy`/`http_proxy` silently beats `session.proxies`
+  in `requests` (env proxies merge at request level) — when `ARSHIN_PROXY` is
+  set, `build_session` also sets `session.trust_env = False` so the explicit
+  configuration always wins.
 
 ## Verification
 
