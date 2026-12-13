@@ -11,7 +11,8 @@ Pipeline: download the verification snapshot of ФГИС «Аршин» (the Rus
 metrology registry, `fgis.gost.ru`) → convert it to partitioned parquet → load it
 into ClickHouse → the CLI `arshin-match match` joins a billing XLSX export
 against the database and returns the ГРСИ registry number and verification data
-for every meter serial.
+for every meter serial. The `arshin-match grsi` command maintains the ГРСИ
+registry reference (`arshin.grsi`) from the ФГИС registry 4 JSON API.
 
 Full snapshot: ~582 million rows (~21 GiB in ClickHouse). Updates are a full
 monthly rebuild, no delta loading.
@@ -87,6 +88,7 @@ and all results come out as `FORMAT Parquet`.
 | `ARSHIN_PROXY` | empty | `http://host:port` for `fgis.gost.ru` (TLS is dropped from outside RF) |
 | `ARSHIN_COOKIE` | empty | `session-cookie=...`, if the exporter requires it |
 | `ARSHIN_EXPORTER_URL` | `https://fgis.gost.ru/fundmetrology/exporter/poverki/` | export page |
+| `ARSHIN_GRSI_URL` | `https://fgis.gost.ru/fundmetrology/api/registry/4/data` | ГРСИ registry JSON API (`grsi` command) |
 | `ARSHIN_HTTP_TIMEOUT` | `60` | DB request timeout, seconds |
 
 ## Data model
@@ -123,7 +125,9 @@ Skip indexes: `minmax` on `valid_date`, `set(0)` on `mit_number`.
 
 * `arshin.grsi (grsi String, title String, maker String)` — `ORDER BY grsi`,
   ГРСИ registry reference (~104k rows) feeding the «Наименование» and
-  «Производитель» columns.
+  «Производитель» columns. Refreshed by `arshin-match grsi` (JSON API →
+  parquet → staging `grsi_new` → `EXCHANGE TABLES`); an empty table only
+  leaves those columns empty — the `LEFT JOIN` never drops result rows.
 * `arshin.billing (run_id UInt64, row_no UInt32, serial String, serial_norm String,
   tip String, model String)` — `ORDER BY (run_id, serial_norm)`, the input meter
   list; `run_id` keeps concurrent runs from interfering.
@@ -284,6 +288,7 @@ src/arshin_match/
   download.py          exporter page → snapshots (chunks, retries, proxy, md5)
   toparquet.py         nested zip/CSV layers → typed parquet (multiprocessing)
   load.py              parquet → ClickHouse, --reset via EXCHANGE TABLES
+  grsi.py              ГРСИ registry JSON API → parquet → load via EXCHANGE TABLES
   match.py             XLSX → temp table → matching query
   xlsxwrite.py         sheets «Аршин2»/«Финал» (XML edit + openpyxl reference)
   rules.py             normalization and SQL filter fragments (see Matching rules)

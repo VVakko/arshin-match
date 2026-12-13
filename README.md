@@ -46,6 +46,7 @@ source .venv/bin/activate
 cp .env.example .env            # ARSHIN_CH_URL=http://<машина A>:8123/ и пароль
 arshin-match doctor             # связь, версия, схема, место на диске
 arshin-match update             # download → to-parquet → load --reset → doctor
+arshin-match grsi               # справочник ГРСИ (колонки «Наименование», «Производитель»)
 arshin-match match --in billing.xlsx --out result.xlsx
 ```
 
@@ -60,13 +61,14 @@ arshin-match match --in billing.xlsx --out result.xlsx
 | `arshin-match download [--date YYYYMMDD] [--keep-parts] [--with-deltas]` | скачать базовый слепок (при `--with-deltas` — и месячные дельты) в `ARSHIN_DATA_DIR`, проверить размер и md5 |
 | `arshin-match to-parquet [--snapshot FILE] [--out DIR] [--workers N] [--force]` | конвертировать zip-слепок (вложенные zip/CSV читаются потоково) в партиционированный parquet + `manifest.json`; при готовом датасете пересборка пропускается, `--force` — пересобрать |
 | `arshin-match load [--dataset DIR] [--reset] [--table NAME]` | загрузить parquet в БД (`INSERT ... FORMAT Parquet` с ретраями); при `--reset` — в `poverki_new` и `EXCHANGE TABLES` |
+| `arshin-match grsi [--out DIR] [--skip-download] [--no-load]` | выгрузить реестр ГРСИ из JSON API (208 страниц по 500 записей) → parquet + `manifest.json` → загрузка в `arshin.grsi` (staging + `EXCHANGE`); питает колонки «Наименование» и «Производитель» |
 | `arshin-match update [--date YYYYMMDD] [--force]` | полный цикл `download → to-parquet → load --reset → doctor` с отчётом |
 | `arshin-match match --in BILLING.xlsx [--sheet Биллинг] [--out RESULT.xlsx] [--columns-map MAP.json]` | сопоставить ПУ из биллинговой выгрузки с базой поверок |
 | `arshin-match stats [--top N]` | строк, партиции, годы, размер, топ ГРСИ (`--top` — сколько № ГРСИ в топе, по умолчанию 10) |
 | `arshin-match selftest [--fixture DIR]` | end-to-end без сети на маленькой фикстуре |
 
 Общие флаги: `--json` (машинночитаемый отчёт) и `--verbose` у всех команд,
-`--dry-run` — у `download`, `to-parquet` и `update` (напечатать план, ничего
+`--dry-run` — у `download`, `to-parquet`, `grsi` и `update` (напечатать план, ничего
 не выполняя). Команды `match` и `selftest` подключаются в следующих версиях —
 их флаги могут уточняться.
 
@@ -76,6 +78,8 @@ arshin-match match --in billing.xlsx --out result.xlsx
 arshin-match download --date 20261201 --keep-parts
 arshin-match to-parquet --snapshot data/poverki.snapshot.20261201.csv.zip --workers 8
 arshin-match load --dataset data/poverki_parquet --reset
+arshin-match grsi --dry-run                     # план выгрузки реестра без сети
+arshin-match grsi --skip-download               # загрузка уже скачанного parquet в БД
 arshin-match match --in billing.xlsx --sheet Биллинг --out result.xlsx --json
 arshin-match stats --json
 ```
@@ -96,6 +100,7 @@ arshin-match stats --json
 | `ARSHIN_PROXY` | пусто | `http://host:port` для `fgis.gost.ru` |
 | `ARSHIN_COOKIE` | пусто | `session-cookie=...`, если exporter его требует |
 | `ARSHIN_EXPORTER_URL` | `https://fgis.gost.ru/fundmetrology/exporter/poverki/` | страница выгрузки |
+| `ARSHIN_GRSI_URL` | `https://fgis.gost.ru/fundmetrology/api/registry/4/data` | JSON API реестра ГРСИ (команда `grsi`) |
 | `ARSHIN_HTTP_TIMEOUT` | `60` | таймаут запросов к БД, сек |
 
 ## Документация
@@ -103,6 +108,7 @@ arshin-match stats --json
 * `docs/DEPLOY.md` — развёртывание на двух машинах, `.env`, права пользователя БД,
   ежемесячное обновление;
 * `docs/DATA.md` — что за слепок: страница exporter, размер, md5, прокси, кука;
+  реестр ГРСИ (команда `grsi`);
 * `docs/RULES.md` — правила сопоставления и чем они откалиброваны;
 * `docs/RUNLOG.md` — журнал замеров полного прогона `update`.
 

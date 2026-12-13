@@ -34,8 +34,9 @@ docker compose up -d            # ClickHouse 26.8 на портах 8123 и 9000
   образа сам пишет `users.d/default-user.xml`, каталог целиком только для
   чтения ломает старт.
 * Схема (`db/init/01-schema.sql`: база `arshin`, таблицы `poverki`, `grsi`,
-  `billing`, `poverki_new`, вью `electro` и `last_poverka`) применяется
-  автоматически при первой загрузке (`arshin-match load`), если таблицы нет.
+  `billing`, `poverki_new`, `grsi_new`, вью `electro` и `last_poverka`)
+  применяется автоматически при первой загрузке (`arshin-match load`),
+  если таблицы нет.
 
 ### Права пользователя БД
 
@@ -89,6 +90,7 @@ arshin-match doctor             # связь, версия, схема, мест
 | `ARSHIN_PROXY` | пусто | `http://host:port` для `fgis.gost.ru` (вне РФ TLS рвётся) |
 | `ARSHIN_COOKIE` | пусто | `session-cookie=...`, если exporter его требует |
 | `ARSHIN_EXPORTER_URL` | `https://fgis.gost.ru/fundmetrology/exporter/poverki/` | страница выгрузки |
+| `ARSHIN_GRSI_URL` | `https://fgis.gost.ru/fundmetrology/api/registry/4/data` | JSON API реестра ГРСИ (команда `grsi`) |
 | `ARSHIN_HTTP_TIMEOUT` | `60` | таймаут запросов к БД, сек |
 
 ## Первый набор данных
@@ -127,6 +129,13 @@ arshin-match update
 После обновления сверьте объёмы: `arshin-match stats` — число строк
 (~582 млн), разрез по годам партиций и размер должны соответствовать
 ориентирам из `docs/DATA.md`.
+
+Справочник ГРСИ (колонки «Наименование» и «Производитель» в результате
+`match`) обновляется после загрузки слепка отдельной командой:
+
+```bash
+arshin-match grsi               # ~15 минут, почти всё время — постраничная выгрузка API
+```
 
 ## Сопоставление биллинга
 
