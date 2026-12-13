@@ -388,16 +388,18 @@ def _sheet_xml(
     return "".join(parts)
 
 
-def write_sheet(
-    src: Path | str,
-    dst: Path | str,
-    records: list[list[object]],
-    *,
-    sheet_name: str,
-    headers: Sequence[str] = HEADERS,
-    widths: Sequence[int] = WIDTHS,
-) -> dict:
-    """Append (or replace) a sheet of typed cells in a copy of ``src``.
+@dataclass(frozen=True)
+class SheetSpec:
+    """One sheet to append: name, typed-cell rows, headers and widths."""
+
+    name: str
+    records: list[list[object]]
+    headers: Sequence[str] = HEADERS
+    widths: Sequence[int] = WIDTHS
+
+
+def write_sheets(src: Path | str, dst: Path | str, sheets: Sequence[SheetSpec]) -> dict:
+    """Append (or replace) several sheets of typed cells in a copy of ``src``.
 
     The generic fast writer behind the «Аршин» and «Финал» sheets: foreign
     parts are copied byte-for-byte, an existing sheet with the same name is
@@ -415,16 +417,19 @@ def write_sheet(
         styles_xml = zin.read("xl/styles.xml").decode("utf-8")
 
         styles_xml, date_style, dt_style = _ensure_date_styles(styles_xml)
-        (
-            workbook_xml,
-            rels_xml,
-            ct_xml,
-            removed_part,
-        ) = _remove_named_sheet(workbook_xml, rels_xml, ct_xml, sheet_name)
+        skip = {"xl/calcChain.xml"}
+        for spec in sheets:
+            (
+                workbook_xml,
+                rels_xml,
+                ct_xml,
+                removed_part,
+            ) = _remove_named_sheet(workbook_xml, rels_xml, ct_xml, spec.name)
+            if removed_part:
+                skip.add(removed_part)
 
         sheet_id = max(int(x) for x in re.findall(r'sheetId="(\d+)"', workbook_xml)) + 1
         rid_n = max(int(x) for x in re.findall(r'Id="rId(\d+)"', rels_xml)) + 1
-        rid = f"rId{rid_n}"
         part_n = 1 + max(
             (
                 int(m.group(1))
@@ -432,26 +437,33 @@ def write_sheet(
             ),
             default=0,
         )
-        part = f"xl/worksheets/sheet{part_n}.xml"
 
-        workbook_xml = workbook_xml.replace(
-            "</sheets>",
-            f'<sheet name="{escape(sheet_name)}" sheetId="{sheet_id}" '
-            f'r:id="{rid}"/></sheets>',
-        )
-        rels_xml = rels_xml.replace(
-            "</Relationships>",
-            f'<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/'
-            f'officeDocument/2006/relationships/worksheet" '
-            f'Target="{part.removeprefix("xl/")}"/></Relationships>',
-        )
+        new_parts: dict[str, bytes] = {}
+        for i, spec in enumerate(sheets):
+            rid = f"rId{rid_n + i}"
+            part = f"xl/worksheets/sheet{part_n + i}.xml"
+            workbook_xml = workbook_xml.replace(
+                "</sheets>",
+                f'<sheet name="{escape(spec.name)}" sheetId="{sheet_id + i}" '
+                f'r:id="{rid}"/></sheets>',
+            )
+            rels_xml = rels_xml.replace(
+                "</Relationships>",
+                f'<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/'
+                f'officeDocument/2006/relationships/worksheet" '
+                f'Target="{part.removeprefix("xl/")}"/></Relationships>',
+            )
+            ct_xml = ct_xml.replace(
+                "</Types>",
+                f'<Override PartName="/{part}" ContentType="application/vnd.'
+                f'openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+            )
+            sheet_xml = _sheet_xml(
+                spec.records, (date_style, dt_style), spec.headers, spec.widths
+            ).encode("utf-8")
+            new_parts[part] = sheet_xml
         # A stale calcChain would not know the new formulas — Excel rebuilds it.
         ct_xml = re.sub(r"<Override PartName=\"/xl/calcChain\.xml\"[^>]*/>", "", ct_xml)
-        ct_xml = ct_xml.replace(
-            "</Types>",
-            f'<Override PartName="/{part}" ContentType="application/vnd.'
-            f'openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
-        )
 
         patched = {
             "xl/workbook.xml": workbook_xml.encode("utf-8"),
@@ -459,23 +471,34 @@ def write_sheet(
             "[Content_Types].xml": ct_xml.encode("utf-8"),
             "xl/styles.xml": styles_xml.encode("utf-8"),
         }
-        skip = {"xl/calcChain.xml"}
-        if removed_part:
-            skip.add(removed_part)
-        sheet_xml = _sheet_xml(records, (date_style, dt_style), headers, widths).encode(
-            "utf-8"
-        )
-
         with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
             for item in zin.infolist():
                 if item.filename in skip:
                     continue
                 data = patched.get(item.filename) or zin.read(item.filename)
                 zout.writestr(item.filename, data)
-            zout.writestr(part, sheet_xml)
+            for part, sheet_xml in new_parts.items():
+                zout.writestr(part, sheet_xml)
     finally:
         zin.close()
-    return {"sheet": sheet_name, "rows": len(records), "out": str(dst)}
+    return {
+        "sheets": [{"sheet": spec.name, "rows": len(spec.records)} for spec in sheets],
+        "out": str(dst),
+    }
+
+
+def write_sheet(
+    src: Path | str,
+    dst: Path | str,
+    records: list[list[object]],
+    *,
+    sheet_name: str,
+    headers: Sequence[str] = HEADERS,
+    widths: Sequence[int] = WIDTHS,
+) -> dict:
+    """Append (or replace) one sheet of typed cells in a copy of ``src``."""
+    result = write_sheets(src, dst, [SheetSpec(sheet_name, records, headers, widths)])
+    return {"sheet": sheet_name, "rows": len(records), "out": result["out"]}
 
 
 def write_arshin_sheet(

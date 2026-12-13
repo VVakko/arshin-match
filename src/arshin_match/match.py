@@ -13,8 +13,15 @@ with the electricity-meter filter **inside** the ``poverki`` subquery (outside
 it the join probes all ~582M rows instead of ~13M), a LEFT JOIN to ``grsi``
 for the registry title and maker, and the result ordered by ``row_no`` then
 ``verification_date DESC``.  The answer comes back as ``FORMAT Parquet`` and is
-read with pyarrow.  The result sheets («Аршин»/«Финал») build on this table
-and are added by their own items.
+read with pyarrow.
+
+Stage 3 renders the result sheets into a copy of the billing workbook
+(the input file is never modified): «Аршин» — every verification record as
+a 19-column row (:mod:`arshin_match.xlsxwrite`), «Финал» — one row per
+billing row chosen by the calibrated priority tuple
+(:mod:`arshin_match.final`).  The ``INDEX/MATCH`` layout of «Аршин» is
+derived from the columns the billing sheet actually has
+(:func:`arshin_layout`).
 
 Column headers are configurable through ``--columns-map`` (a JSON object
 ``{logical: header}`` merged over the defaults).  The defaults are the
@@ -36,17 +43,27 @@ import re
 import sys
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import openpyxl
 import pyarrow as pa
 import pyarrow.parquet as pq
+from openpyxl.utils import get_column_letter
 
 from .ch import ClickHouseClient, _check_ident
 from .config import Settings, load_settings
+from .final import FINAL_HEADERS, FINAL_SHEET, FINAL_WIDTHS, build_final_rows
 from .load import ensure_schema
 from .rules import electricity_filter_sql, normalize_serial, serial_norm_sql
+from .xlsxwrite import (
+    SHEET_NAME,
+    ArshinLayout,
+    SheetSpec,
+    XlsxWriteError,
+    build_arshin_rows,
+    write_sheets,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -90,11 +107,17 @@ class BillingRow:
 
 @dataclass(frozen=True)
 class BillingExtract:
-    """Extraction result: the rows plus what happened while reading."""
+    """Extraction result: the rows plus what happened while reading.
+
+    ``columns`` maps every resolved logical field to its 0-based sheet
+    column index — the result sheets use it to point their ``INDEX/MATCH``
+    formulas at the columns the billing export actually has.
+    """
 
     sheet: str
     rows: list[BillingRow]
     skipped_empty_serial: int = 0
+    columns: dict[str, int] = field(default_factory=dict)
 
 
 def clean_cell(value: object) -> str:
@@ -149,13 +172,11 @@ def _resolve_columns(headers: list[str], columns: dict[str, str]) -> dict[str, i
         positions.setdefault(header, index)
     resolved: dict[str, int] = {}
     missing: list[str] = []
-    for field, header in columns.items():
+    for name, header in columns.items():
         if header in positions:
-            resolved[field] = positions[header]
-        elif field in OPTIONAL_FIELDS:
-            logger.warning(
-                "sheet has no column %r; field %r stays empty", header, field
-            )
+            resolved[name] = positions[header]
+        elif name in OPTIONAL_FIELDS:
+            logger.warning("sheet has no column %r; field %r stays empty", header, name)
         else:
             missing.append(header)
     if missing:
@@ -214,8 +235,8 @@ def read_billing(
         headers = [clean_cell(value) for value in header_cells]
         resolved = _resolve_columns(headers, columns)
 
-        def cell(row: tuple, field: str) -> str:
-            index = resolved.get(field)
+        def cell(row: tuple, name: str) -> str:
+            index = resolved.get(name)
             if index is None or index >= len(row):
                 return ""
             return clean_cell(row[index])
@@ -242,7 +263,10 @@ def read_billing(
                 )
             )
         return BillingExtract(
-            sheet=worksheet.title, rows=rows, skipped_empty_serial=skipped
+            sheet=worksheet.title,
+            rows=rows,
+            skipped_empty_serial=skipped,
+            columns=resolved,
         )
     finally:
         workbook.close()
@@ -405,6 +429,56 @@ def run_match(
     return table, report
 
 
+# -- result sheets (stage 3) ----------------------------------------------------------
+
+
+def arshin_layout(extract: BillingExtract) -> ArshinLayout:
+    """``INDEX/MATCH`` layout derived from the billing sheet's real columns.
+
+    ``key_col`` points at the row-number column the formulas match on;
+    ``kod_col``/``tip_col``/``model_col`` are set only when the export has
+    the respective column (the optional fields may be absent).
+    """
+
+    def letter(name: str) -> str | None:
+        index = extract.columns.get(name)
+        return get_column_letter(index + 1) if index is not None else None
+
+    return ArshinLayout(
+        billing_sheet=extract.sheet,
+        key_col=letter("row_no") or "A",
+        kod_col=letter("kod_object"),
+        tip_col=letter("tip"),
+        model_col=letter("model"),
+    )
+
+
+def dogovor_map(extract: BillingExtract) -> dict[int, str]:
+    """row_no -> «Номер договора» for «Аршин»; rows without one are skipped."""
+    return {row.row_no: row.dogovor for row in extract.rows if row.dogovor}
+
+
+def write_result_sheets(
+    in_file: Path | str,
+    out_file: Path | str,
+    extract: BillingExtract,
+    matches: object,
+) -> dict:
+    """Write the «Аршин» and «Финал» sheets into a copy of the billing workbook."""
+    arshin_records = build_arshin_rows(
+        matches, layout=arshin_layout(extract), dogovor=dogovor_map(extract)
+    )
+    final_records = build_final_rows(extract.rows, matches)
+    return write_sheets(
+        in_file,
+        out_file,
+        [
+            SheetSpec(SHEET_NAME, arshin_records),
+            SheetSpec(FINAL_SHEET, final_records, FINAL_HEADERS, FINAL_WIDTHS),
+        ],
+    )
+
+
 # -- CLI -----------------------------------------------------------------------------
 
 
@@ -489,9 +563,8 @@ def run(args: argparse.Namespace, settings: Settings | None = None) -> int:
             f"{in_file}: no verification records matched any serial "
             "(is arshin.poverki loaded? run arshin-match update)"
         )
+    report.update(write_result_sheets(in_file, out_file, extract, table))
     _emit(report, args.json)
-    if not args.json:
-        print("note: the result sheets («Аршин»/«Финал») are not implemented yet")
     return 0
 
 
@@ -510,7 +583,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         return run(args)
-    except (MatchError, ValueError) as exc:
+    except (MatchError, ValueError, XlsxWriteError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

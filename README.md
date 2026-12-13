@@ -63,14 +63,13 @@ arshin-match match --in billing.xlsx --out result.xlsx
 | `arshin-match load [--dataset DIR] [--reset] [--table NAME]` | загрузить parquet в БД (`INSERT ... FORMAT Parquet` с ретраями); при `--reset` — в `poverki_new` и `EXCHANGE TABLES` |
 | `arshin-match grsi [--out DIR] [--skip-download] [--no-load]` | выгрузить реестр ГРСИ из JSON API (208 страниц по 500 записей) → parquet + `manifest.json` → загрузка в `arshin.grsi` (staging + `EXCHANGE`); питает колонки «Наименование» и «Производитель» |
 | `arshin-match update [--date YYYYMMDD] [--force]` | полный цикл `download → to-parquet → load --reset → doctor` с отчётом |
-| `arshin-match match --in BILLING.xlsx [--sheet Биллинг] [--out RESULT.xlsx] [--columns-map MAP.json]` | сопоставить ПУ из биллинговой выгрузки с базой поверок |
+| `arshin-match match --in BILLING.xlsx [--sheet Биллинг] [--out RESULT.xlsx] [--columns-map MAP.json]` | сопоставить ПУ из биллинговой выгрузки с базой поверок; в файл `--out` пишет листы `Аршин` и `Финал`, исходный файл не меняется |
 | `arshin-match stats [--top N]` | строк, партиции, годы, размер, топ ГРСИ (`--top` — сколько № ГРСИ в топе, по умолчанию 10) |
 | `arshin-match selftest [--fixture DIR]` | end-to-end без сети: фикстура 10 000 строк → загрузка → матч 100 ПУ → сверка с ожидаемым; плюс инвариант `data/sample.xlsx` — 250 из 250 попаданий (пропускается при пустой `poverki`) |
 
 Общие флаги: `--json` (машинночитаемый отчёт) и `--verbose` у всех команд,
-`--dry-run` — у `download`, `to-parquet`, `grsi` и `update` (напечатать план, ничего
-не выполняя). Команда `match` подключается в следующих версиях (листы
-«Аршин»/«Финал» в разработке) — её флаги могут уточняться.
+`--dry-run` — у `download`, `to-parquet`, `grsi`, `update` и `match`
+(напечатать план или сводку по файлу, ничего не выполняя).
 
 Примеры:
 
