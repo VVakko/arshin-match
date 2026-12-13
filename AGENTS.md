@@ -197,6 +197,10 @@ ClickHouse 26.8 / image `clickhouse/clickhouse-server`:
 * there is no `EXCHANGE` privilege to grant — `EXCHANGE TABLES` (like `RENAME`)
   is permitted by `SELECT + CREATE + INSERT + DROP` on both tables, so
   `GRANT ... EXCHANGE ...` is a syntax error and a bad user config kills startup;
+* `TRUNCATE` needs a dedicated `TRUNCATE` privilege that the grant contract above
+  deliberately does not include — staging cleanup uses `DROP TABLE` +
+  `CREATE TABLE ... AS` (both granted, `AS` clones the full DDL); a `TRUNCATE`
+  in the code fails against a contract-conformant user with `Code: 497`;
 * inside `users.d/*.xml` `<grants><query>` the grantee is implicit (the user
   being defined) — writing `GRANT ... TO <user>` kills startup with
   `Code 347: You can't specify grantees in query using config file`;

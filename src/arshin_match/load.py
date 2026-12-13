@@ -15,7 +15,7 @@ partially created schema (e.g. a missing ``poverki_new``).
 ``--reset`` (the monthly full rebuild) loads into the staging table
 ``poverki_new`` and then swaps it with ``poverki`` atomically via
 ``EXCHANGE TABLES``; the old snapshot stays in ``poverki_new`` as an implicit
-rollback until the next load truncates it.
+rollback until the next load drops and recreates it.
 """
 
 from __future__ import annotations
@@ -170,9 +170,9 @@ def load_dataset(
 
     Without ``reset`` the parts are appended to ``table`` and the row count is
     verified to grow by exactly ``manifest["rows"]``.  With ``reset`` the parts
-    go to the staging table ``poverki_new`` (truncated first, so an interrupted
-    previous run cannot leave partial data) and are then swapped with
-    ``poverki`` atomically; ``reset`` only makes sense for the main table.
+    go to the staging table ``poverki_new`` (dropped and recreated first, so an
+    interrupted previous run cannot leave partial data) and are then swapped
+    with ``poverki`` atomically; ``reset`` only makes sense for the main table.
 
     Returns a report dict: database, table, reset flag, file count, manifest
     rows, row counts before/after and whether the exchange happened.
@@ -195,7 +195,14 @@ def load_dataset(
         raise LoadError(f"target table {database}.{target} does not exist")
 
     if reset:
-        client.query(f"TRUNCATE TABLE {database}.{STAGING_TABLE}")
+        # DROP + CREATE (not TRUNCATE): TRUNCATE needs a dedicated privilege
+        # outside the CLI<->DB grant contract (AGENTS.md); DROP and CREATE
+        # are granted, and CREATE ... AS clones the full DDL of the main
+        # table (engine, ORDER BY, skip indexes, defaults).
+        client.query(f"DROP TABLE {database}.{STAGING_TABLE}")
+        client.query(
+            f"CREATE TABLE {database}.{STAGING_TABLE} AS {database}.{MAIN_TABLE}"
+        )
         rows_before = 0
     else:
         rows_before = count_rows(client, target)

@@ -233,12 +233,12 @@ def test_reset_exchanges_tables(client, dataset):
 
 
 @pytest.mark.db
-def test_reset_truncates_partial_staging(client, dataset):
+def test_reset_recreates_partial_staging(client, dataset):
     # A previous interrupted run left partial data in the staging table.
     load_dataset(client, dataset, table="poverki_new")
     assert count_rows(client, "poverki_new") == 5
     report = load_dataset(client, dataset, reset=True)
-    assert report["rows_after"] == 5  # not 10: staging was truncated first
+    assert report["rows_after"] == 5  # not 10: staging was recreated first
 
 
 @pytest.mark.db
