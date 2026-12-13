@@ -1,0 +1,115 @@
+# arshin-match
+
+Сопоставление приборов учёта из биллинговой выгрузки (XLSX) с базой поверок
+ФГИС «Аршин» (ГРСИ). Пайплайн: скачивание слепка поверок с `fgis.gost.ru` →
+конвертация в parquet → загрузка в ClickHouse → CLI-команда `arshin-match match`,
+которая по заводским номерам ПУ находит № ГРСИ и данные последней поверки.
+
+Полный слепок — ~582 млн строк (~21 ГиБ в ClickHouse), обновление — полная
+пересборка раз в месяц. Точечный выбор по заводскому номеру — единицы миллисекунд.
+
+> **Проект не аффилирован с Росаккредитацией.** Все данные принадлежат ФГИС
+> «Аршин» (ФБУ «Российский институт метрологии» / `fgis.gost.ru`); проект
+> использует только открытые выгрузки.
+
+## Требования
+
+* **Машина A (база данных):** Docker с `docker compose`, ~30 ГиБ свободного
+  места на диске.
+* **Машина B (CLI):** Python 3.11+, [uv](https://docs.astral.sh/uv/) (для
+  `make install`), ~15 ГиБ свободного места для слепка и parquet.
+* **Доступ к `fgis.gost.ru` из РФ** — сайт не отдаёт TLS из-за рубежа, нужен
+  российский HTTP-прокси (`ARSHIN_PROXY`).
+* Сетевая связность B → A по порту 8123 (HTTP ClickHouse).
+
+## Быстрый старт (две машины)
+
+### Машина A — база ClickHouse
+
+```bash
+git clone <адрес репозитория> && cd arshin-match
+cp .env.example .env            # заполнить ARSHIN_CH_PASSWORD
+cd db
+./prepare.sh                    # генерирует файл пользователя из .env
+docker compose up -d            # ClickHouse 26.8 на портах 8123 и 9000
+```
+
+### Машина B — CLI
+
+```bash
+git clone <адрес репозитория> && cd arshin-match
+make install                    # .venv через uv (зависит от uv.lock)
+source .venv/bin/activate
+cp .env.example .env            # ARSHIN_CH_URL=http://<машина A>:8123/ и пароль
+arshin-match doctor             # связь, версия, схема, место на диске
+arshin-match update             # download → to-parquet → load --reset → doctor
+arshin-match match --in billing.xlsx --out result.xlsx
+```
+
+В результате `match` в `result.xlsx` появятся листы `Аршин2` (все найденные
+поверки) и `Финал` (одна строка на строку биллинга); исходный файл не меняется.
+
+## Команды
+
+| команда | что делает |
+|---|---|
+| `arshin-match doctor` | проверка связи с БД, версии, наличия схемы, места на диске; код 0/1 |
+| `arshin-match download [--date YYYYMMDD] [--keep-parts] [--with-deltas]` | скачать базовый слепок (при `--with-deltas` — и месячные дельты) в `ARSHIN_DATA_DIR`, проверить размер и md5 |
+| `arshin-match to-parquet [--snapshot FILE] [--workers N]` | конвертировать zip-слепок (вложенные zip/CSV читаются потоково) в партиционированный parquet + `manifest.json` |
+| `arshin-match load [--dataset DIR] [--reset] [--table NAME]` | загрузить parquet в БД (`INSERT ... FORMAT Parquet` с ретраями); при `--reset` — в `poverki_new` и `EXCHANGE TABLES` |
+| `arshin-match update` | полный цикл `download → to-parquet → load --reset → doctor` с отчётом |
+| `arshin-match match --in BILLING.xlsx [--sheet Биллинг] [--out RESULT.xlsx] [--columns-map MAP.json]` | сопоставить ПУ из биллинговой выгрузки с базой поверок |
+| `arshin-match stats` | строк, партиции, годы, размер, топ ГРСИ |
+| `arshin-match selftest [--fixture DIR]` | end-to-end без сети на маленькой фикстуре |
+
+Общие флаги: `--json` (машинночитаемый отчёт), `--dry-run`, `--verbose`.
+
+Примеры:
+
+```bash
+arshin-match download --date 20261201 --keep-parts
+arshin-match to-parquet --snapshot data/poverki.snapshot.20261201.csv.zip --workers 8
+arshin-match load --dataset data/poverki_parquet --reset
+arshin-match match --in billing.xlsx --sheet Биллинг --out result.xlsx --json
+arshin-match stats --json
+```
+
+## Настройка
+
+Только переменные окружения (или `.env` в каталоге запуска). Путей и паролей
+в коде нет.
+
+| переменная | по умолчанию | назначение |
+|---|---|---|
+| `ARSHIN_CH_URL` | `http://localhost:8123/` | адрес ClickHouse |
+| `ARSHIN_CH_USER` | `arshin` | пользователь |
+| `ARSHIN_CH_PASSWORD` | — | пароль (только из `.env`) |
+| `ARSHIN_DB` | `arshin` | имя базы |
+| `ARSHIN_DATA_DIR` | `./data` | каталог для слепков и parquet |
+| `ARSHIN_WORKERS` | `min(12, cpu)` | процессов при конвертации |
+| `ARSHIN_PROXY` | пусто | `http://host:port` для `fgis.gost.ru` |
+| `ARSHIN_COOKIE` | пусто | `session-cookie=...`, если exporter его требует |
+| `ARSHIN_EXPORTER_URL` | `https://fgis.gost.ru/fundmetrology/exporter/poverki/` | страница выгрузки |
+| `ARSHIN_HTTP_TIMEOUT` | `60` | таймаут запросов к БД, сек |
+
+## Документация
+
+* `docs/DEPLOY.md` — развёртывание на двух машинах, `.env`, права пользователя БД,
+  ежемесячное обновление;
+* `docs/DATA.md` — что за слепок: страница exporter, размер, md5, прокси, кука;
+* `docs/RULES.md` — правила сопоставления и чем они откалиброваны.
+
+## Разработка
+
+Окружение ставится одной командой `make install` (uv создаёт `.venv` по
+`uv.lock`, включая dev-инструменты). Единственная проверка — локальный
+`make check` (`ruff check`, `ruff format --check`,
+`pytest -q -m "not internet and not db"`). Интеграционные тесты помечены
+маркерами `internet` (нужны сеть и RF-прокси) и `db` (нужен запущенный
+ClickHouse) и запускаются вручную: `make test-db`, `make test-internet`.
+CI/CD в проекте нет намеренно.
+
+## Лицензия
+
+MIT — см. файл `LICENSE`. Код — MIT; данные ФГИС «Аршин» принадлежат их
+правообладателю и в репозиторий не включаются.

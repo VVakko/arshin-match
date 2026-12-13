@@ -1,0 +1,246 @@
+# AGENTS.md — arshin-match
+
+Conventions for agent sessions working on this repository. `SPEC.md` and `TODO.md`
+are planning files and are **not committed**, so everything a fresh session needs
+must be in this file. If reality and this file diverge, fix this file in the same
+change.
+
+## What this is
+
+Pipeline: download the verification snapshot of ФГИС «Аршин» (the Russian federal
+metrology registry, `fgis.gost.ru`) → convert it to partitioned parquet → load it
+into ClickHouse → the CLI `arshin-match match` joins a billing XLSX export
+against the database and returns the ГРСИ registry number and verification data
+for every meter serial.
+
+Full snapshot: ~582 million rows (~21 GiB in ClickHouse). Updates are a full
+monthly rebuild, no delta loading.
+
+## Language rule (hard)
+
+* Code, docstrings, comments and this file: **English**.
+* `README.md` and `docs/`: **Russian** (the users are Russian utility engineers).
+* Keep Russian only where translation is impossible: filter literals
+  (`ЭЛЕКТР`, `СЧЁТЧИК`, `ВАТТ-ЧАС`), SQL, sheet names (`Аршин2`, `Финал`)
+  and column headers.
+
+## Hard rules
+
+* **No CI/CD** — no GitHub Actions, no automated builds or publishing. The only
+  gate is `make check` run locally.
+* **No new dependencies without explicit discussion.** The stack is fixed:
+  Python 3.11+, `requests`, `pyarrow`, `openpyxl`, `python-dotenv`. Do not add
+  `clickhouse-connect` — ClickHouse is reached over HTTP 8123 with `requests`.
+* **Never change the matching rules below silently.** They are calibrated
+  against a reference built from the ФГИС API; any change needs written
+  justification and re-measurement against the reference.
+* **No paths or passwords in code.** Configuration comes only from environment
+  variables / `.env`.
+* The input XLSX is never modified: results go to a new file, foreign sheets
+  and table objects are preserved byte-for-byte.
+
+## Topology and CLI ↔ DB contract
+
+Two independent services:
+
+* **Machine A** — ClickHouse in Docker (`db/`: `compose.yaml`, `config/`,
+  `init/`, `prepare.sh`), ports 8123 (HTTP) and 9000 (native, unused by the CLI).
+* **Machine B** — the CLI (`src/arshin_match/`), talks to the DB over HTTP only.
+
+The DB user needs `SELECT`/`INSERT` over HTTP plus `CREATE`, `INSERT`, `DROP`
+and `EXCHANGE` in the single `arshin` database. No SSH, no filesystem access on
+the DB server, no native client. `INTO OUTFILE` is not usable if
+`user_files_path` is mounted read-only; stream results as `FORMAT Parquet`
+instead.
+
+| operation | request |
+|---|---|
+| connectivity check | `GET /?query=SELECT version()` |
+| schema check | `SELECT count() FROM system.tables WHERE database = ? AND name = ?` |
+| data load | `POST /?query=INSERT INTO <tbl> FORMAT Parquet`, body = parquet file streamed |
+| partitions / size | `system.parts` (`bytes_on_disk` is a `system.parts` column, not a table column) |
+| matching | `INSERT ... FORMAT CSV` into a temp table + `SELECT ... FORMAT Parquet` |
+
+## Environment variables (single configuration point)
+
+| variable | default | purpose |
+|---|---|---|
+| `ARSHIN_CH_URL` | `http://localhost:8123/` | ClickHouse address |
+| `ARSHIN_CH_USER` | `arshin` | user |
+| `ARSHIN_CH_PASSWORD` | — | password (from `.env` only) |
+| `ARSHIN_DB` | `arshin` | database name |
+| `ARSHIN_DATA_DIR` | `./data` | directory for snapshots and parquet |
+| `ARSHIN_WORKERS` | `min(12, cpu)` | processes for the parquet conversion |
+| `ARSHIN_PROXY` | empty | `http://host:port` for `fgis.gost.ru` (TLS is dropped from outside RF) |
+| `ARSHIN_COOKIE` | empty | `session-cookie=...`, if the exporter requires it |
+| `ARSHIN_EXPORTER_URL` | `https://fgis.gost.ru/fundmetrology/exporter/poverki/` | export page |
+| `ARSHIN_HTTP_TIMEOUT` | `60` | DB request timeout, seconds |
+
+## Data model
+
+### `arshin.poverki` — verification snapshot
+
+| column | type | note |
+|---|---|---|
+| `vri_id` | `String` | verification record ID in ФГИС |
+| `org_title` | `String` | verifier (organization that performed the verification) |
+| `mit_number` | `LowCardinality(String)` | ГРСИ registry number |
+| `mit_title` | `String` | instrument title |
+| `mit_notation` | `String` | type designation |
+| `mi_modification` | `String` | modification |
+| `mi_number` | `String` | serial number (search key) |
+| `verification_date` | `Nullable(Date)` | garbage (`0001-…`, `1899-…`) → `NULL` |
+| `valid_date` | `Nullable(Date)` | empty in ~19 % of rows |
+| `result_docnum` | `String` | verification document number |
+| `applicability` | `UInt8` | application allowed |
+| `created` / `modified` | `Nullable(DateTime64(3))` | `modified` often empty |
+| `link_id`, `doc_id`, `note` | `String` | service fields |
+| `loaded_at` | `DateTime DEFAULT now()` | load timestamp |
+
+```
+ENGINE = MergeTree
+PARTITION BY toYear(ifNull(verification_date, toDate('1970-01-01')))
+ORDER BY (mi_number, mit_number)
+SETTINGS index_granularity = 8192
+```
+
+Skip indexes: `minmax` on `valid_date`, `set(0)` on `mit_number`.
+
+### Helper tables
+
+* `arshin.grsi (grsi String, title String, maker String)` — `ORDER BY grsi`,
+  ГРСИ registry reference (~104k rows) feeding the «Наименование» and
+  «Производитель» columns.
+* `arshin.billing (run_id UInt64, row_no UInt32, serial String, serial_norm String,
+  tip String, model String)` — `ORDER BY (run_id, serial_norm)`, the input meter
+  list; `run_id` keeps concurrent runs from interfering.
+* `arshin.poverki_new` — exact copy of `poverki` for the atomic swap
+  (`EXCHANGE TABLES`) during `--reset` loads.
+* Views `electro` (the filter below) and `last_poverka` (`argMax` per
+  `mi_number, mit_number`).
+
+### Parquet layer
+
+`<ARSHIN_DATA_DIR>/poverki_parquet/verification_year=YYYY/part-<pid>-<idx>.parquet`
+plus `verification_year=other` for garbage dates. Columns are **typed**
+(dates `date32`, `created`/`modified` `timestamp[ms]`, rest `string`) so the
+load is a plain `INSERT ... FORMAT Parquet` with no SQL conversion. Dates
+outside the target type range become `NULL` at conversion time. A
+`manifest.json` (row count, schema version, snapshot date) lets `load` verify
+it inserted exactly what was converted.
+
+## Matching rules (calibrated — change only with justification)
+
+1. **Key = normalized serial number.**
+   Python: `re.sub(r"\s+", "", s).upper().lstrip("0") or "0"`.
+   ClickHouse: `ltrim(upperUTF8(replaceRegexpAll(mi_number, '\\s+', '')), '0')`.
+2. **"This is an electricity meter" filter** — must be applied **inside the
+   subquery** on `poverki` (otherwise the join probes all 582M rows instead
+   of ~13M):
+
+   ```
+   t = upperUTF8(mit_title)
+   (ЭЛЕКТР and ЭНЕРГ)
+   or (ЭНЕРГ and (СЧЕТЧИК or СЧЁТЧИК or ВАТТ-ЧАС) and not ТЕПЛ)
+   or ((СЧЕТЧИК or СЧЁТЧИК) and СТАТИЧ)
+   or ((СЧЕТЧИК or СЧЁТЧИК) and ФАЗ)
+   ```
+
+   `upperUTF8`, not `upper`: plain `upper` only uppercases ASCII and yields
+   3 rows instead of 57M on Cyrillic. `upperUTF8` does **not** fold `Ё` → `Е`,
+   so `СЧЁТЧИК` must always be a separate condition.
+3. **Join**: `INNER` on the normalized serial against the billing list,
+   `LEFT JOIN arshin.grsi` on `mit_number` for the maker column.
+4. **Result sort**: `row_no`, then `verification_date DESC`.
+5. Reference on the historical 50 000-row billing export: ~60k records,
+   ~29.6k billing rows with a hit.
+
+## Result format (XLSX)
+
+* Sheet **`Аршин2`** — 19 columns: `№ строки, Номер договора, Код объекта, ID,
+  № реестра, Наименование, Обозначение типа, Тип ПУ из Биллинга,
+  Модификация ПУ из Биллинга, Модификация, Зав. номер, Дата поверки,
+  Действ. до, Пригоден, Поверитель, № документа, Производитель,
+  Время сохранения, Поисковый запрос`.
+  «Код объекта»/«Тип ПУ»/«Модификация ПУ» are `INDEX/MATCH` formulas into the
+  billing sheet; «Пригоден» = `valid_date >= today`; date formats `mm-dd-yy`
+  and `m/d/yy h:mm`; control characters `[\x00-\x08\x0b-\x0c\x0e-\x1f]` are
+  stripped.
+* Sheet **`Финал`** — one row per billing row: maximum by the tuple (a meter
+  beats АИИС/test installations → valid verification → freshest date →
+  designation/modification match against «Тип ПУ»/«Модель» → registry number
+  and modification for determinism).
+* Fast sheet writing = direct XML edit inside the xlsx zip (~2 s per 60k rows
+  vs ~27 min with `openpyxl`); `openpyxl` stays as the reference implementation
+  and for reading.
+
+## Known pitfalls (verified — do not rediscover)
+
+ClickHouse 26.8 / image `clickhouse/clickhouse-server`:
+
+* no `lts`/`stable` tags, versions only (`26.8`, `26.8.54`); `-distroless` is
+  unusable — no `/bin/sh`, so healthcheck and client break;
+* mount config files **individually**: the entrypoint writes
+  `users.d/default-user.xml` itself, mounting the whole directory `:ro` breaks
+  startup;
+* the user file must be readable by uid 101 inside the container (`644`),
+  otherwise `Access to file denied` and the server never opens its ports;
+* an unknown setting in a profile kills the server at startup (26.8 has no
+  `output_format_datetime_format`);
+* `toDate(1970, 1, 1)` is invalid — only `toDate('1970-01-01')`;
+* the table function `parquet_scan` does not exist: local files go through
+  `file(path, format)` with a path **inside** `user_files_path`;
+* `bytes_on_disk` is a column of `system.parts`, not of table data;
+* Cyrillic aliases only inside backticks; the format name is
+  `PrettyCompactNoEscapes`;
+* `init/*.sql` runs only on an empty `./data` — loading must be able to apply
+  the schema itself when the table is missing.
+
+Data and Excel:
+
+* DuckDB does not unescape `\\` in string literals:
+  `regexp_replace(x,'\\s+',…)` silently fails to strip whitespace (the old
+  reference lost 9 records this way); in ClickHouse `'\\s+'` is correct;
+* use `RecordBatch.to_table()` and `table.to_pylist()` — otherwise column
+  names end up in the Excel cells instead of values;
+* a `*.parquet` glob must not pick up neighbouring `.xlsx` files;
+* multiprocessing part names must contain the PID, otherwise parts overwrite
+  each other;
+* in the snapshot some rows have an empty `mit_number`, some embed the registry
+  number in the title (`79430-20/Счетчик …`); spellings like «Электросчетчики…»,
+  «счетчик эл.энергии…» exist — a prefix test "starts with Счетчики" loses them;
+* `fgis.gost.ru` does not serve TLS from outside Russia — an RF proxy is
+  required; download in chunks with retries, the session cookie may expire.
+
+## Verification
+
+* Dev environment: `make install` — uv creates `.venv` from `uv.lock`
+  (runtime deps + the dev group: ruff, pytest, pytest-cov). `uv.lock` is
+  committed; after changing dependencies run `uv lock` and re-run
+  `make install`.
+* `make check` = `ruff check . && ruff format --check . && pytest -q -m "not internet and not db"`
+  — the only gate, run locally before declaring work done.
+* Integration tests carry pytest markers and are excluded from `make check`:
+  `internet` (needs network + RF proxy) and `db` (needs a running ClickHouse).
+  Run them manually: `make test-db`, `make test-internet`.
+
+## Repository layout
+
+```
+db/                    compose.yaml + config/ + init/01-schema.sql + prepare.sh + load.sh
+pyproject.toml         package arshin_match, console script, ruff, pytest config
+uv.lock                locked dependencies (uv)
+src/arshin_match/
+  config.py            environment variables, single point
+  ch.py                ClickHouse HTTP client (query, insert_parquet, health)
+  download.py          exporter page → snapshots (chunks, retries, proxy, md5)
+  toparquet.py         nested zip/CSV layers → typed parquet (multiprocessing)
+  load.py              parquet → ClickHouse, --reset via EXCHANGE TABLES
+  match.py             XLSX → temp table → matching query
+  xlsxwrite.py         sheets «Аршин2»/«Финал» (XML edit + openpyxl reference)
+  rules.py             normalization and SQL filter fragments (see Matching rules)
+  cli.py               argparse, subcommands, --json
+tests/                 fixtures: mini-snapshot.zip, mini-billing.xlsx, expected slices
+docs/                  DEPLOY.md, DATA.md, RULES.md — Russian
+.env.example  README.md  .gitignore
+```

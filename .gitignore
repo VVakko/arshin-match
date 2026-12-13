@@ -1,0 +1,48 @@
+# .gitignore – Python-specific artifacts
+
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+
+# Packaging and distribution
+build/
+dist/
+wheels/
+*.egg
+*.egg-info/
+.eggs/
+
+# Testing and coverage
+.coverage
+coverage/
+htmlcov/
+.htmlcov/
+.pytest_cache/
+.tox/
+
+# Linters and static type checking
+.ruff_cache/
+.mypy_cache/
+
+# Downloaded snapshots and parquet datasets
+*.db
+*.parquet
+*.sqlite*
+
+# Flask files (if used)
+.flaskenv
+instance/
+
+# Data files (keep directory, ignore contents)
+data/*
+!data/.gitkeep
+
+# Configuration (secrets)
+.env
