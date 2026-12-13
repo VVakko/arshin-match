@@ -194,6 +194,10 @@ ClickHouse 26.8 / image `clickhouse/clickhouse-server`:
 * there is no `EXCHANGE` privilege to grant — `EXCHANGE TABLES` (like `RENAME`)
   is permitted by `SELECT + CREATE + INSERT + DROP` on both tables, so
   `GRANT ... EXCHANGE ...` is a syntax error and a bad user config kills startup;
+* `CREATE TABLE ... LIKE ...` is a syntax error in 26.8 — clone a table
+  structure with `CREATE TABLE [IF NOT EXISTS] <new> AS <existing>`;
+* `has(String, substring)` is rejected in 26.8 (first argument must be an
+  array/map) — do substring checks as `positionUTF8(haystack, needle) > 0`;
 * Cyrillic aliases only inside backticks; the format name is
   `PrettyCompactNoEscapes`;
 * `init/*.sql` runs only on an empty `./data` — loading must be able to apply
