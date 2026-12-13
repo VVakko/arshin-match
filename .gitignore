@@ -48,3 +48,7 @@ data/*
 
 # Configuration (secrets)
 .env
+
+# Generated selftest fixtures (arshin-match selftest)
+tests/fixtures/selftest-snapshot.zip
+tests/fixtures/selftest_parquet/

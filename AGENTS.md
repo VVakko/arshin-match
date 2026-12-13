@@ -296,6 +296,7 @@ src/arshin_match/
   grsi.py              ГРСИ registry JSON API → parquet → load via EXCHANGE TABLES
   match.py             XLSX → temp table → matching query
   xlsxwrite.py         sheets «Аршин2»/«Финал» (XML edit + openpyxl reference)
+  selftest.py          offline end-to-end check: generated 10k-row fixture → load → match
   rules.py             normalization and SQL filter fragments (see Matching rules)
   cli.py               argparse, subcommands, --json
 tests/                 fixtures: mini-snapshot.zip, mini-billing.xlsx, expected slices

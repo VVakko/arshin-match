@@ -65,12 +65,12 @@ arshin-match match --in billing.xlsx --out result.xlsx
 | `arshin-match update [--date YYYYMMDD] [--force]` | полный цикл `download → to-parquet → load --reset → doctor` с отчётом |
 | `arshin-match match --in BILLING.xlsx [--sheet Биллинг] [--out RESULT.xlsx] [--columns-map MAP.json]` | сопоставить ПУ из биллинговой выгрузки с базой поверок |
 | `arshin-match stats [--top N]` | строк, партиции, годы, размер, топ ГРСИ (`--top` — сколько № ГРСИ в топе, по умолчанию 10) |
-| `arshin-match selftest [--fixture DIR]` | end-to-end без сети на маленькой фикстуре |
+| `arshin-match selftest [--fixture DIR]` | end-to-end без сети: фикстура 10 000 строк → загрузка → матч 100 ПУ → сверка с ожидаемым; плюс инвариант `data/sample.xlsx` — 250 из 250 попаданий (пропускается при пустой `poverki`) |
 
 Общие флаги: `--json` (машинночитаемый отчёт) и `--verbose` у всех команд,
 `--dry-run` — у `download`, `to-parquet`, `grsi` и `update` (напечатать план, ничего
-не выполняя). Команды `match` и `selftest` подключаются в следующих версиях —
-их флаги могут уточняться.
+не выполняя). Команда `match` подключается в следующих версиях (листы
+«Аршин2»/«Финал» в разработке) — её флаги могут уточняться.
 
 Примеры:
 
@@ -82,6 +82,7 @@ arshin-match grsi --dry-run                     # план выгрузки ре
 arshin-match grsi --skip-download               # загрузка уже скачанного parquet в БД
 arshin-match match --in billing.xlsx --sheet Биллинг --out result.xlsx --json
 arshin-match stats --json
+arshin-match selftest --json                      # end-to-end проверка на фикстурах
 ```
 
 ## Настройка
