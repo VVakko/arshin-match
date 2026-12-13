@@ -6,7 +6,7 @@ archives, and the archives hold the CSV files — ``;``-separated UTF-8,
 16 columns, no header.  Nested archives are read through a seekable view
 into the parent file, so nothing is ever unpacked to disk.
 
-Rows are typed at conversion time (SPEC §4.3): ``verification_date`` and
+Rows are typed at conversion time: ``verification_date`` and
 ``valid_date`` become ``date32``, ``created``/``modified`` ``timestamp[ms]``,
 everything else stays ``string`` so the load is a plain
 ``INSERT ... FORMAT Parquet``.  Dates outside the ClickHouse target range

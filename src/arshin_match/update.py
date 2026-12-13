@@ -33,7 +33,7 @@ from .toparquet import (
 
 logger = logging.getLogger(__name__)
 
-# Stage order of the monthly rebuild (SPEC §5: one step with a report).
+# Stage order of the monthly rebuild (one step with a report).
 STAGE_NAMES = ("download", "to-parquet", "load", "doctor")
 
 

@@ -58,14 +58,17 @@ arshin-match match --in billing.xlsx --out result.xlsx
 |---|---|
 | `arshin-match doctor` | проверка связи с БД, версии, наличия схемы, места на диске; код 0/1 |
 | `arshin-match download [--date YYYYMMDD] [--keep-parts] [--with-deltas]` | скачать базовый слепок (при `--with-deltas` — и месячные дельты) в `ARSHIN_DATA_DIR`, проверить размер и md5 |
-| `arshin-match to-parquet [--snapshot FILE] [--workers N]` | конвертировать zip-слепок (вложенные zip/CSV читаются потоково) в партиционированный parquet + `manifest.json` |
+| `arshin-match to-parquet [--snapshot FILE] [--out DIR] [--workers N] [--force]` | конвертировать zip-слепок (вложенные zip/CSV читаются потоково) в партиционированный parquet + `manifest.json`; при готовом датасете пересборка пропускается, `--force` — пересобрать |
 | `arshin-match load [--dataset DIR] [--reset] [--table NAME]` | загрузить parquet в БД (`INSERT ... FORMAT Parquet` с ретраями); при `--reset` — в `poverki_new` и `EXCHANGE TABLES` |
-| `arshin-match update` | полный цикл `download → to-parquet → load --reset → doctor` с отчётом |
+| `arshin-match update [--date YYYYMMDD] [--force]` | полный цикл `download → to-parquet → load --reset → doctor` с отчётом |
 | `arshin-match match --in BILLING.xlsx [--sheet Биллинг] [--out RESULT.xlsx] [--columns-map MAP.json]` | сопоставить ПУ из биллинговой выгрузки с базой поверок |
-| `arshin-match stats` | строк, партиции, годы, размер, топ ГРСИ |
+| `arshin-match stats [--top N]` | строк, партиции, годы, размер, топ ГРСИ (`--top` — сколько № ГРСИ в топе, по умолчанию 10) |
 | `arshin-match selftest [--fixture DIR]` | end-to-end без сети на маленькой фикстуре |
 
-Общие флаги: `--json` (машинночитаемый отчёт), `--dry-run`, `--verbose`.
+Общие флаги: `--json` (машинночитаемый отчёт) и `--verbose` у всех команд,
+`--dry-run` — у `download`, `to-parquet` и `update` (напечатать план, ничего
+не выполняя). Команды `match` и `selftest` подключаются в следующих версиях —
+их флаги могут уточняться.
 
 Примеры:
 
@@ -100,7 +103,8 @@ arshin-match stats --json
 * `docs/DEPLOY.md` — развёртывание на двух машинах, `.env`, права пользователя БД,
   ежемесячное обновление;
 * `docs/DATA.md` — что за слепок: страница exporter, размер, md5, прокси, кука;
-* `docs/RULES.md` — правила сопоставления и чем они откалиброваны.
+* `docs/RULES.md` — правила сопоставления и чем они откалиброваны;
+* `docs/RUNLOG.md` — журнал замеров полного прогона `update`.
 
 ## Разработка
 
