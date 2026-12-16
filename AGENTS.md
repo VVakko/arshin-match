@@ -89,7 +89,7 @@ and all results come out as `FORMAT Parquet`.
 | `ARSHIN_COOKIE` | empty | `session-cookie=...`, if the exporter requires it |
 | `ARSHIN_EXPORTER_URL` | `https://fgis.gost.ru/fundmetrology/exporter/poverki/` | export page |
 | `ARSHIN_GRSI_URL` | `https://fgis.gost.ru/fundmetrology/api/registry/4/data` | ГРСИ registry JSON API (`grsi` command) |
-| `ARSHIN_HTTP_TIMEOUT` | `60` | DB request timeout, seconds |
+| `ARSHIN_HTTP_TIMEOUT` | `180` | DB request timeout, seconds |
 
 ## Data model
 
@@ -214,6 +214,16 @@ candidate pair is accepted separately with >=10 training serials and >=20
 leave-one-serial-out predictions at >=99.5% agreement; certificate expiry and
 registration recency are not historical evidence. The JSON
 `historical_audit.numeric_series` report lists every accepted candidate.
+`serial_numeric_alias` applies the same per-candidate validation to full canonical
+model aliases (minimum comparison-key length 8, no short-family merging).
+Optional `serial_numeric_registry` trains only on exact
+`(mit_number, mit_notation, mi_modification)` signatures seen in strict labels;
+`--full-series` queries those unique serials, `--series-out` saves them and
+`--series-parquet` reuses the answer. Validation removes every spelling of the target normalized serial.
+`serial_raw_history` resolves strict serial ambiguity only when one GRSI owns the
+raw serial form and at least two verifications independent by date or verifier.
+Weak non-strict serial hits are not promoted (a measured hidden-label check
+rejected that idea).
 A prefix needs three other serials and >=98% dominance (length 4..10); a
 whole-model majority needs ten serials and >=98% dominance. Both leave-one-out
 self-check and production use these same thresholds. Sparse unique candidates
@@ -231,7 +241,8 @@ longest model prefix > weak type prefix. Support counts only break ties after
 designation quality; they never make a candidate confirmed.
 
 Output adds «ГРСИ» (one row per billing row: number, status, confidence,
-method, reason, alternatives), «Кандидаты ГРСИ» (up to five candidates per
+method, reason, alternatives; «Обозначение типа ГРСИ» sits right after «Номер
+ГРСИ»), «Кандидаты ГРСИ» (up to five candidates per
 unique model, for grouped manual review) and «Сводка ГРСИ» alongside the usual
 «Аршин»/«Финал». The JSON/report includes a leave-one-out self-check against
 strict serial+model labels; it measures internal consistency and is not an
@@ -239,14 +250,17 @@ independent FGIS API accuracy benchmark. See `docs/RESOLVE.md`.
 `--matches-parquet` reuses a saved `match` answer without re-uploading billing.
 
 Full 259 757-row calibration/verification run (snapshot 20261201): serial hits
-144 593; GRSI filled for 256 898 (98.90%), of which 168 427 (64.84%) are
-`авто`, 88 471 are review candidates, 2 668 are non-meters and only 191 have no
-candidate. Numeric series restored 10 011 historical numbers through 22 used
-model/candidate pairs (their validation: 2 256/2 256). Leave-one-out rates:
-consensus 99.91%, serial prefix 99.75%, model majority 96.31%, supported unique
-model 98.59%; the numeric-series method scored 763/763 in the final evidence
-chain. Review-only conflict/ambiguous methods are deliberately much weaker.
-Exact counts and limits are in `docs/RESOLVE.md`.
+144 593; GRSI filled for 256 898 (98.90%), of which 173 902 (66.95%) are
+`авто`, 82 996 are review candidates, 2 668 are non-meters and only 191 have no
+candidate. Billing numeric series restored 10 011 historical numbers through 22
+used pairs (validation 2 256/2 256). Additional checks restored 5 475: 551 via
+14 used alias groups (1 328/1 328), 4 920 via 35 full-snapshot groups
+(3 537/3 538; 13 527 439 source serials) and 4 via raw serial + repeated history.
+Leave-one-out rates: consensus 99.91%, serial prefix 99.75%, model majority
+96.31%, supported unique model 98.59%; numeric methods scored 763/763 (billing),
+142/142 (aliases) and 305/306 (full snapshot) in the final evidence chain.
+Review-only conflict/ambiguous methods are deliberately much weaker. Exact
+counts and limits are in `docs/RESOLVE.md`.
 
 ## Result format (XLSX)
 

@@ -15,15 +15,20 @@ from arshin_match.config import load_settings
 from arshin_match.match import BillingRow
 from arshin_match.resolve import (
     CANDIDATES_SHEET,
+    GRSI_HEADERS,
     GRSI_SHEET,
     SUMMARY_SHEET,
+    Choice,
     ModelIndex,
     NumericSeriesEvidence,
+    RegistryNumericSeriesEvidence,
     SerialEvidence,
     canon,
     dictionary_query,
     notation_aliases,
     registry_query,
+    registry_serials_query,
+    resolve_choices,
     resolve_rows,
     run,
     strict_model_match,
@@ -67,6 +72,10 @@ def billing(row_no: int, tip: str, model: str) -> BillingRow:
         tip=tip,
         model=model,
     )
+
+
+def grsi_value(row: list[object], header: str) -> object:
+    return row[GRSI_HEADERS.index(header)]
 
 
 def match(row_no: int, grsi: str, notation: str, modification: str = "") -> dict:
@@ -157,14 +166,23 @@ def test_resolution_evidence_layers_and_non_meter_rows():
 
     resolution = resolve_rows(billing_rows, matches, index)
     by_row = {row[0]: row for row in resolution.rows}
-    assert by_row[1][4] == "10-01" and by_row[1][7] == "serial_model"
-    assert by_row[2][4] == "10-01" and by_row[2][7] == "model_serial_consensus"
-    assert by_row[3][4] == "20-02" and by_row[3][7] == "model_unique"
-    assert by_row[4][4] == "40-04" and by_row[4][7] == "model_ambiguous"
-    assert by_row[4][5] == "проверить" and by_row[4][10] == "30-03"
-    assert by_row[5][4] == "" and by_row[5][5] == "не ПУ"
-    assert by_row[6][4] == "99-99" and by_row[6][7] == "serial_unconfirmed"
-    assert by_row[7][4] == "" and by_row[7][5] == "нет кандидата"
+    assert grsi_value(by_row[1], "Номер ГРСИ") == "10-01"
+    assert grsi_value(by_row[1], "Обозначение типа ГРСИ") == "НАРТИС-И300"
+    assert grsi_value(by_row[1], "Метод") == "serial_model"
+    assert grsi_value(by_row[2], "Номер ГРСИ") == "10-01"
+    assert grsi_value(by_row[2], "Метод") == "model_serial_consensus"
+    assert grsi_value(by_row[3], "Номер ГРСИ") == "20-02"
+    assert grsi_value(by_row[3], "Метод") == "model_unique"
+    assert grsi_value(by_row[4], "Номер ГРСИ") == "40-04"
+    assert grsi_value(by_row[4], "Метод") == "model_ambiguous"
+    assert grsi_value(by_row[4], "Решение") == "проверить"
+    assert grsi_value(by_row[4], "Альтернативы") == "30-03"
+    assert grsi_value(by_row[5], "Номер ГРСИ") == ""
+    assert grsi_value(by_row[5], "Решение") == "не ПУ"
+    assert grsi_value(by_row[6], "Номер ГРСИ") == "99-99"
+    assert grsi_value(by_row[6], "Метод") == "serial_unconfirmed"
+    assert grsi_value(by_row[7], "Номер ГРСИ") == ""
+    assert grsi_value(by_row[7], "Решение") == "нет кандидата"
     assert resolution.report["with_grsi"] == 5
     assert resolution.report["without_grsi"] == 2
     assert len(resolution.rows) == len(billing_rows)
@@ -175,10 +193,44 @@ def test_ambiguous_serial_model_hit_requires_review():
     matches = [match(1, "1-01", "ЦЭ2727У"), match(1, "2-02", "ЦЭ2727У")]
     index = ModelIndex([registry_row("1-01", "ЦЭ2727У")], [])
     resolution = resolve_rows(rows, matches, index)
-    assert resolution.rows[0][4] == "2-02"  # deterministic calibrated fallback
-    assert resolution.rows[0][5] == "проверить"
-    assert resolution.rows[0][7] == "serial_model_ambiguous"
-    assert resolution.rows[0][10] == "1-01"
+    row = resolution.rows[0]
+    assert grsi_value(row, "Номер ГРСИ") == "2-02"  # calibrated fallback
+    assert grsi_value(row, "Решение") == "проверить"
+    assert grsi_value(row, "Метод") == "serial_model_ambiguous"
+    assert grsi_value(row, "Альтернативы") == "1-01"
+
+
+def test_raw_serial_and_repeated_history_disambiguate_strict_hits():
+    rows = [
+        BillingRow(1, "00123", "123", "ЦЭ2727У", "ЦЭ2727У"),
+        BillingRow(2, "00456", "456", "ЦЭ2727У", "ЦЭ2727У"),
+    ]
+
+    def raw_match(row_no: int, grsi: str, serial: str, suffix: str) -> dict:
+        record = match(row_no, grsi, "ЦЭ2727У")
+        record["mi_number"] = serial
+        record["vri_id"] = f"vri-{row_no}-{grsi}-{suffix}"
+        record["org_title"] = f"Поверитель {suffix}"
+        record["verification_date"] = f"2024-01-0{suffix}"
+        return record
+
+    matches = [
+        raw_match(1, "1-01", "00123", "1"),
+        raw_match(1, "1-01", "00123", "2"),
+        raw_match(1, "2-02", "123", "3"),
+        raw_match(2, "1-01", "00456", "1"),
+        raw_match(2, "2-02", "456", "2"),
+    ]
+    index = ModelIndex(
+        [registry_row("1-01", "ЦЭ2727У"), registry_row("2-02", "ЦЭ2727У")], []
+    )
+    resolution = resolve_rows(rows, matches, index)
+    by_row = {row[0]: row for row in resolution.rows}
+    assert grsi_value(by_row[1], "Номер ГРСИ") == "1-01"
+    assert grsi_value(by_row[1], "Метод") == "serial_raw_history"
+    assert grsi_value(by_row[1], "Решение") == "авто"
+    assert grsi_value(by_row[2], "Метод") == "serial_model_ambiguous"
+    assert grsi_value(by_row[2], "Решение") == "проверить"
 
 
 def test_sparse_model_candidate_requires_review():
@@ -187,9 +239,9 @@ def test_sparse_model_candidate_requires_review():
         [dictionary_row("1-01", "РЕДКИЙ-1", "РЕДКИЙ-1", 1)],
     )
     resolution = resolve_rows([billing(1, "РЕДКИЙ-1", "РЕДКИЙ-1")], [], index)
-    assert resolution.rows[0][4] == "1-01"
-    assert resolution.rows[0][5] == "проверить"
-    assert resolution.rows[0][7] == "model_sparse"
+    assert grsi_value(resolution.rows[0], "Номер ГРСИ") == "1-01"
+    assert grsi_value(resolution.rows[0], "Решение") == "проверить"
+    assert grsi_value(resolution.rows[0], "Метод") == "model_sparse"
 
 
 def test_dominant_model_majority_is_automatic():
@@ -254,14 +306,14 @@ def test_numeric_series_recovers_history_but_does_not_extrapolate():
     resolution = resolve_rows(rows, matches, index)
     by_row = {row[0]: row for row in resolution.rows}
 
-    assert by_row[1000][4] == "1-01"
-    assert by_row[1000][5] == "авто"
-    assert by_row[1000][6] == "средняя"
-    assert by_row[1000][7] == "serial_numeric_series"
-    assert "скрытая проверка кандидата" in by_row[1000][8]
+    assert grsi_value(by_row[1000], "Номер ГРСИ") == "1-01"
+    assert grsi_value(by_row[1000], "Решение") == "авто"
+    assert grsi_value(by_row[1000], "Уверенность") == "средняя"
+    assert grsi_value(by_row[1000], "Метод") == "serial_numeric_series"
+    assert "скрытая проверка кандидата" in grsi_value(by_row[1000], "Основание")
 
-    assert by_row[1001][5] == "проверить"
-    assert by_row[1001][7] == "model_serial_conflict"
+    assert grsi_value(by_row[1001], "Решение") == "проверить"
+    assert grsi_value(by_row[1001], "Метод") == "model_serial_conflict"
     audit = resolution.report["historical_audit"]["numeric_series"]
     assert audit["accepted_candidates"] == 2
     assert audit["validation"]["correct"] == audit["validation"]["total"]
@@ -275,10 +327,66 @@ def test_numeric_series_requires_calibrated_support():
     rows, matches, index = _numeric_series_case(5)
     resolution = resolve_rows(rows, matches, index)
     by_row = {row[0]: row for row in resolution.rows}
-    assert by_row[1000][7] == "model_serial_conflict"
-    assert by_row[1000][5] == "проверить"
+    assert grsi_value(by_row[1000], "Метод") == "model_serial_conflict"
+    assert grsi_value(by_row[1000], "Решение") == "проверить"
     audit = resolution.report["historical_audit"]["numeric_series"]
     assert audit["accepted_candidates"] == 0
+
+
+def test_numeric_series_uses_validated_full_model_aliases():
+    rows, matches, _ = _numeric_series_case(30)
+    for index in range(1, 60, 2):
+        billing_row = rows[index]
+        rows[index] = BillingRow(
+            billing_row.row_no,
+            billing_row.serial,
+            billing_row.serial_norm,
+            "ДРУГОЙ ТИП",
+            "ЧИСЛОВАЯ МОДЕЛЬ",
+        )
+    trusted = {record["row_no"]: record["mit_number"] for record in matches}
+    current = Choice(
+        grsi="2-02",
+        status="проверить",
+        confidence="низкая",
+        method="model_serial_conflict",
+    )
+    pair_evidence = NumericSeriesEvidence(rows, trusted)
+    alias_evidence = NumericSeriesEvidence(rows, trusted, scope="model_alias")
+
+    assert pair_evidence.audit(rows[60], current) is current
+    choice = alias_evidence.audit(rows[60], current)
+    assert choice.grsi == "1-01"
+    assert choice.method == "serial_numeric_alias"
+    assert choice.status == "авто"
+
+
+def test_full_registry_series_excludes_own_serial_during_validation():
+    rows, matches, _ = _numeric_series_case(30)
+    _, by_row, trusted, pair_labels = resolve_choices(rows, matches)
+    serials = [
+        {
+            "mit_number": record["mit_number"],
+            "mit_notation": record["mit_notation"],
+            "mi_modification": record["mi_modification"],
+            "mi_number": record["mi_number"],
+        }
+        for record in matches
+    ]
+    evidence = RegistryNumericSeriesEvidence(
+        rows, by_row, trusted, pair_labels, serials
+    )
+    current = Choice(
+        grsi="2-02",
+        status="проверить",
+        confidence="низкая",
+        method="model_serial_conflict",
+    )
+    choice = evidence.audit(rows[60], current)
+    assert choice.grsi == "1-01"
+    assert choice.method == "serial_numeric_registry"
+    assert choice.status == "авто"
+    assert evidence.report()["source_records"] == 60
 
 
 def test_numeric_series_rejects_a_competitor_at_the_boundary_tie():
@@ -291,6 +399,12 @@ def test_numeric_series_rejects_a_competitor_at_the_boundary_tie():
 def test_queries_use_configured_database():
     assert "custom_db.grsi" in registry_query("custom_db")
     assert "custom_db.poverki" in dictionary_query("custom_db")
+    serial_query = registry_serials_query("custom_db", [("1-01", "НЕВА", "МОД 'А'")])
+    assert "custom_db.poverki" in serial_query
+    group_by = "GROUP BY mit_number, mit_notation, mi_modification, mi_number"
+    assert group_by in serial_query
+    with pytest.raises(ValueError):
+        registry_serials_query("custom_db", [])
     with pytest.raises(ValueError):
         registry_query("bad; DROP TABLE grsi")
 
@@ -325,7 +439,16 @@ def test_cached_match_run_writes_resolution_sheets(tmp_path, monkeypatch, capsys
         assert GRSI_SHEET in workbook.sheetnames
         assert CANDIDATES_SHEET in workbook.sheetnames
         assert SUMMARY_SHEET in workbook.sheetnames
-        assert workbook[GRSI_SHEET].max_row == 8  # seven billing rows + header
+        worksheet = workbook[GRSI_SHEET]
+        assert worksheet.max_row == 8  # seven billing rows + header
+        headers = [cell.value for cell in next(worksheet.iter_rows(max_row=1))]
+        assert headers == list(GRSI_HEADERS)
+        assert headers[2:6] == [
+            "Тип ПУ из Биллинга",
+            "Модель из Биллинга",
+            "Номер ГРСИ",
+            "Обозначение типа ГРСИ",
+        ]
     finally:
         workbook.close()
 

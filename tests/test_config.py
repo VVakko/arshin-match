@@ -24,7 +24,7 @@ def test_defaults_without_environment():
     assert s.cookie == ""
     assert s.exporter_url == "https://fgis.gost.ru/fundmetrology/exporter/poverki/"
     assert s.grsi_url == "https://fgis.gost.ru/fundmetrology/api/registry/4/data"
-    assert s.http_timeout == 60.0
+    assert s.http_timeout == 180.0
 
 
 def test_default_workers_is_capped_at_12():

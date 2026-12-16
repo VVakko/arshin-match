@@ -23,7 +23,7 @@ DEFAULT_DB = "arshin"
 DEFAULT_DATA_DIR = "./data"
 DEFAULT_EXPORTER_URL = "https://fgis.gost.ru/fundmetrology/exporter/poverki/"
 DEFAULT_GRSI_URL = "https://fgis.gost.ru/fundmetrology/api/registry/4/data"
-DEFAULT_HTTP_TIMEOUT = 60.0
+DEFAULT_HTTP_TIMEOUT = 180.0
 MAX_DEFAULT_WORKERS = 12
 
 _DB_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")

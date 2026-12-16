@@ -23,6 +23,10 @@ Evidence levels in the output sheet «ГРСИ»:
   >=98% model-majority evidence;
 * ``serial_numeric_series`` — a bracketed numeric serial run whose historical
   candidate passed per-model leave-one-serial-out validation;
+* ``serial_numeric_alias`` / ``serial_numeric_registry`` — the same guarded
+  interpolation over full model aliases or exact full-snapshot signatures;
+* ``serial_raw_history`` — one raw serial form among strict hits, backed by
+  repeated independent verification history;
 * ``model_unique`` — one best model candidate with at least five verifications;
 * ``model_ambiguous`` / ``serial_model_ambiguous`` — a best guess among
   equivalent registrations, requiring review;
@@ -51,6 +55,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .ch import ClickHouseClient, _check_ident
@@ -78,7 +83,7 @@ from .match import (
     run_match,
     upload_billing,
 )
-from .rules import electricity_filter_sql, is_power_meter
+from .rules import electricity_filter_sql, is_power_meter, normalize_serial
 from .xlsxwrite import (
     SHEET_NAME,
     DateCell,
@@ -103,6 +108,7 @@ GRSI_HEADERS = (
     "Тип ПУ из Биллинга",
     "Модель из Биллинга",
     "Номер ГРСИ",
+    "Обозначение типа ГРСИ",
     "Решение",
     "Уверенность",
     "Метод",
@@ -110,7 +116,6 @@ GRSI_HEADERS = (
     "Равнозначных кандидатов",
     "Альтернативы",
     "Наименование ГРСИ",
-    "Обозначение типа ГРСИ",
     "Производитель",
     "Статус записи ГРСИ",
     "Найдено поверок по серийнику",
@@ -124,6 +129,7 @@ GRSI_WIDTHS = (
     28,
     46,
     14,
+    36,
     16,
     14,
     28,
@@ -131,7 +137,6 @@ GRSI_WIDTHS = (
     14,
     38,
     62,
-    36,
     44,
     20,
     16,
@@ -192,6 +197,31 @@ SELECT
 FROM {database}.poverki
 WHERE {electricity_filter_sql()}
 GROUP BY mit_number, mit_title, mit_notation, mi_modification
+""".strip()
+
+
+def registry_serials_query(
+    database: str, signatures: Sequence[tuple[str, str, str]]
+) -> str:
+    """Read unique serials for exact trusted type/modification signatures."""
+
+    database = _check_ident("database", database)
+    if not signatures:
+        raise ValueError("registry serial query needs at least one signature")
+
+    def quote(value: str) -> str:
+        return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+    tuples = ",".join(
+        "(" + ",".join(quote(clean_text(value)) for value in signature) + ")"
+        for signature in sorted(signatures)
+    )
+    return f"""
+SELECT mit_number, mit_notation, mi_modification, mi_number
+FROM {database}.poverki
+WHERE {electricity_filter_sql()}
+  AND (mit_number, mit_notation, mi_modification) IN ({tuples})
+GROUP BY mit_number, mit_notation, mi_modification, mi_number
 """.strip()
 
 
@@ -559,6 +589,71 @@ def _direct_choice(billing: BillingRow, records: Sequence[Mapping]) -> Choice | 
     )
 
 
+def _raw_serial_history_choice(
+    billing: BillingRow, current: Choice, records: Sequence[Mapping]
+) -> Choice:
+    """Disambiguate strict serial hits by raw form and repeated history."""
+
+    if current.method != "serial_model_ambiguous":
+        return current
+    strong = [
+        record
+        for record in records
+        if clean_text(record.get("mit_number"))
+        and strict_model_match(
+            billing.tip,
+            billing.model,
+            record.get("mit_notation"),
+            record.get("mi_modification"),
+        )
+    ]
+    by_grsi: dict[str, list[Mapping]] = defaultdict(list)
+    for record in strong:
+        by_grsi[clean_text(record.get("mit_number"))].append(record)
+    raw_serial = SerialEvidence._serial(billing.serial)
+    exact = {
+        grsi
+        for grsi, candidates in by_grsi.items()
+        if any(
+            SerialEvidence._serial(record.get("mi_number")) == raw_serial
+            for record in candidates
+        )
+    }
+    if len(exact) != 1:
+        return current
+    grsi = next(iter(exact))
+    candidates = by_grsi[grsi]
+    verifications = {clean_text(record.get("vri_id")) for record in candidates}
+    organizations = {
+        clean_text(record.get("org_title"))
+        for record in candidates
+        if clean_text(record.get("org_title"))
+    }
+    dates = {
+        _as_date(record.get("verification_date"))
+        for record in candidates
+        if _as_date(record.get("verification_date"))
+    }
+    if len(verifications) < 2 or not (len(organizations) >= 2 or len(dates) >= 2):
+        return current
+    return Choice(
+        grsi=grsi,
+        status=STATUS_AUTO,
+        confidence=CONFIDENCE_MEDIUM,
+        method="serial_raw_history",
+        reason=(
+            "исходный серийник точно совпал только у одного ГРСИ; "
+            f"повторная история: {len(verifications)} поверок, "
+            f"{len(organizations)} поверителей, {len(dates)} дат"
+        ),
+        alternatives=tuple(
+            sorted(candidate for candidate in by_grsi if candidate != grsi)
+        ),
+        equivalent_count=len(by_grsi),
+        record=_best_direct_record(candidates, billing),
+    )
+
+
 class SerialEvidence:
     """Calibrated serial-prefix and model-majority evidence.
 
@@ -721,15 +816,26 @@ class NumericSeriesEvidence:
         self,
         billing_rows: Sequence[BillingRow],
         trusted: Mapping[int, str],
+        *,
+        scope: str = "pair",
     ) -> None:
+        if scope not in {"pair", "model_alias", "registry"}:
+            raise ValueError(f"unknown numeric-series scope: {scope}")
+        self.scope = scope
+        self.method = {
+            "pair": "serial_numeric_series",
+            "model_alias": "serial_numeric_alias",
+            "registry": "serial_numeric_registry",
+        }[scope]
         grouped: dict[tuple[str, str], dict[str, set[str]]] = defaultdict(
             lambda: defaultdict(set)
         )
         for billing in billing_rows:
             grsi = trusted.get(billing.row_no)
             serial = SerialEvidence._serial(billing.serial)
-            if grsi and serial.isdigit():
-                grouped[pair_key(billing)][serial].add(grsi)
+            key = self._group_key(billing)
+            if grsi and serial.isdigit() and key is not None:
+                grouped[key][serial].add(grsi)
 
         self._models: dict[
             tuple[str, str], tuple[list[int], list[tuple[int, str, str]]]
@@ -779,6 +885,14 @@ class NumericSeriesEvidence:
                     self.validation["total"] += total
                     self.validation["correct"] += correct
 
+    def _group_key(self, billing: BillingRow) -> tuple[str, str] | None:
+        if self.scope in {"pair", "registry"}:
+            return pair_key(billing)
+        model = canon(billing.model)
+        # Short family names such as «СЕ 101» are not safe aliases: the full
+        # normalized configuration must retain differentiating suffixes.
+        return ("", model) if len(model) >= 8 else None
+
     @classmethod
     def _nearest(
         cls,
@@ -786,11 +900,19 @@ class NumericSeriesEvidence:
         serial: str,
         *,
         own: str | None = None,
+        own_normalized: str | None = None,
     ) -> tuple[str, int]:
         """Return a unanimous bracketed local decision and its support size."""
 
         if not serial.isdigit():
             return "", 0
+
+        def excluded(entry: tuple[int, str, str]) -> bool:
+            return entry[1] == own or (
+                own_normalized is not None
+                and normalize_serial(entry[1]) == own_normalized
+            )
+
         numbers, values = model
         target = int(serial)
         position = bisect_left(numbers, target)
@@ -813,7 +935,7 @@ class NumericSeriesEvidence:
             else:
                 right += 1
             entry = values[index]
-            if entry[1] == own:
+            if excluded(entry):
                 continue
             nearest.append(entry)
             distances.append(abs(entry[0] - target))
@@ -825,12 +947,12 @@ class NumericSeriesEvidence:
         boundary = distances[-1]
         while left >= 0 and abs(numbers[left] - target) == boundary:
             entry = values[left]
-            if entry[1] != own:
+            if not excluded(entry):
                 nearest.append(entry)
             left -= 1
         while right < len(values) and abs(numbers[right] - target) == boundary:
             entry = values[right]
-            if entry[1] != own:
+            if not excluded(entry):
                 nearest.append(entry)
             right += 1
 
@@ -853,38 +975,60 @@ class NumericSeriesEvidence:
 
         if current.method != "model_serial_conflict":
             return current
-        pair = pair_key(billing)
-        model = self._models.get(pair)
-        if model is None:
+        pair = self._group_key(billing)
+        model = self._models.get(pair) if pair is not None else None
+        if pair is None or model is None:
             return current
         serial = SerialEvidence._serial(billing.serial)
         predicted, support = self._nearest(
-            model, serial, own=serial if leave_one_out else None
+            model,
+            serial,
+            own=serial if leave_one_out else None,
+            own_normalized=(
+                normalize_serial(serial)
+                if leave_one_out and self.scope == "registry"
+                else None
+            ),
         )
         validation = self._accepted.get((pair, predicted))
         if not predicted or validation is None:
             return current
-        alternatives = tuple(
-            sorted(grsi for grsi in self._pair_labels[pair] if grsi != predicted)
+        alternatives = (
+            current.alternatives
+            if self.scope == "registry"
+            else tuple(
+                sorted(grsi for grsi in self._pair_labels[pair] if grsi != predicted)
+            )
         )
+        scope_label = {
+            "pair": "точная пара тип+модель",
+            "model_alias": "полное нормализованное обозначение модели",
+            "registry": "весь слепок Аршина",
+        }[self.scope]
         return Choice(
             grsi=predicted,
             status=STATUS_AUTO,
             confidence=CONFIDENCE_MEDIUM,
-            method="serial_numeric_series",
+            method=self.method,
             reason=(
-                f"числовой серийный ряд: {support} ближайших, один ГРСИ; "
+                f"числовой серийный ряд ({scope_label}): {support} ближайших, "
+                "один ГРСИ; "
                 f"скрытая проверка кандидата: {validation['correct']}/"
                 f"{validation['total']}"
             ),
             alternatives=alternatives,
-            equivalent_count=len(self._pair_labels[pair]),
+            equivalent_count=(
+                current.equivalent_count
+                if self.scope == "registry"
+                else len(self._pair_labels[pair])
+            ),
         )
 
     def report(self) -> dict:
         total = self.validation["total"]
         correct = self.validation["correct"]
         return {
+            "scope": self.scope,
             "nearest": self.NEAREST,
             "min_validation": self.MIN_VALIDATION,
             "min_candidate_serials": self.MIN_CANDIDATE_SERIALS,
@@ -910,6 +1054,129 @@ class NumericSeriesEvidence:
                 for (pair, grsi), counts in sorted(self._accepted.items())
             ],
         }
+
+
+class RegistryNumericSeriesEvidence(NumericSeriesEvidence):
+    """Numeric series trained on exact signatures from the whole snapshot.
+
+    Unlike the billing-only models, candidate acceptance is measured on the
+    trusted billing rows after removing every form of the target normalized
+    serial from the full Arshin series.  Thus a verification cannot validate
+    itself through another whitespace or leading-zero spelling.
+    """
+
+    def __init__(
+        self,
+        billing_rows: Sequence[BillingRow],
+        by_row: Mapping[int, Sequence[Mapping]],
+        trusted: Mapping[int, str],
+        pair_labels: Mapping[tuple[str, str], Counter],
+        serial_evidence: object,
+    ) -> None:
+        self.scope = "registry"
+        self.method = "serial_numeric_registry"
+        self.source_records = int(getattr(serial_evidence, "num_rows", 0))
+        signatures = _training_signature_pairs(
+            billing_rows, by_row, trusted, pair_labels
+        )
+        grouped: dict[tuple[str, str], dict[str, set[str]]] = defaultdict(
+            lambda: defaultdict(set)
+        )
+
+        def consume(columns: Mapping[str, Sequence[object]]) -> None:
+            for grsi, notation, modification, serial_value in zip(
+                columns["mit_number"],
+                columns["mit_notation"],
+                columns["mi_modification"],
+                columns["mi_number"],
+                strict=True,
+            ):
+                signature = (
+                    clean_text(grsi),
+                    clean_text(notation),
+                    clean_text(modification),
+                )
+                pairs = signatures.get(signature)
+                serial = SerialEvidence._serial(serial_value)
+                if not pairs or not serial.isdigit():
+                    continue
+                for pair in pairs:
+                    grouped[pair][serial].add(clean_text(grsi))
+
+        if hasattr(serial_evidence, "to_batches"):
+            for batch in serial_evidence.to_batches(max_chunksize=100000):
+                consume(batch.to_pydict())
+        else:
+            consume(
+                {
+                    "mit_number": [row.get("mit_number") for row in serial_evidence],
+                    "mit_notation": [
+                        row.get("mit_notation") for row in serial_evidence
+                    ],
+                    "mi_modification": [
+                        row.get("mi_modification") for row in serial_evidence
+                    ],
+                    "mi_number": [row.get("mi_number") for row in serial_evidence],
+                }
+            )
+            if not self.source_records:
+                self.source_records = len(serial_evidence)
+
+        self._models = {}
+        self._pair_labels = {}
+        self._accepted = {}
+        self.training_serials = 0
+        self.validation = Counter()
+        supports = {}
+        for pair, serial_labels in grouped.items():
+            labels = {
+                serial: next(iter(grsi_values))
+                for serial, grsi_values in serial_labels.items()
+                if len(grsi_values) == 1
+            }
+            if len(set(labels.values())) < 2 or len(labels) < self.NEAREST:
+                continue
+            values = sorted(
+                (int(serial), serial, grsi) for serial, grsi in labels.items()
+            )
+            self._models[pair] = ([value[0] for value in values], values)
+            self._pair_labels[pair] = set(labels.values())
+            supports[pair] = Counter(labels.values())
+            self.training_serials += len(labels)
+
+        predictions: dict[tuple[tuple[str, str], str], Counter] = defaultdict(Counter)
+        for billing in billing_rows:
+            truth = trusted.get(billing.row_no)
+            pair = pair_key(billing)
+            model = self._models.get(pair)
+            if not truth or model is None:
+                continue
+            serial = SerialEvidence._serial(billing.serial)
+            predicted, _ = self._nearest(
+                model, serial, own_normalized=normalize_serial(serial)
+            )
+            if predicted:
+                predictions[(pair, predicted)]["total"] += 1
+                predictions[(pair, predicted)]["correct"] += predicted == truth
+
+        for (pair, grsi), counts in predictions.items():
+            total = counts["total"]
+            correct = counts["correct"]
+            if (
+                total >= self.MIN_VALIDATION
+                and supports[pair][grsi] >= self.MIN_CANDIDATE_SERIALS
+                and correct / total >= self.MIN_VALIDATION_RATE
+            ):
+                self._accepted[(pair, grsi)] = {
+                    "total": total,
+                    "correct": correct,
+                    "serials": supports[pair][grsi],
+                }
+                self.validation["total"] += total
+                self.validation["correct"] += correct
+
+    def report(self) -> dict:
+        return {**super().report(), "source_records": self.source_records}
 
 
 def _model_choice(candidates: Sequence[Candidate]) -> Choice:
@@ -985,6 +1252,63 @@ def resolve_choices(
     return direct_choices, by_row, trusted, pair_labels
 
 
+def _training_signature_pairs(
+    billing_rows: Sequence[BillingRow],
+    by_row: Mapping[int, Sequence[Mapping]],
+    trusted: Mapping[int, str],
+    pair_labels: Mapping[tuple[str, str], Counter],
+) -> dict[tuple[str, str, str], set[tuple[str, str]]]:
+    """Map exact Arshin signatures to conflicting raw billing model pairs."""
+
+    conflicts = {pair for pair, labels in pair_labels.items() if len(labels) > 1}
+    signatures: dict[tuple[str, str, str], set[tuple[str, str]]] = defaultdict(set)
+    for billing in billing_rows:
+        pair = pair_key(billing)
+        truth = trusted.get(billing.row_no)
+        if pair not in conflicts or not truth:
+            continue
+        for record in by_row.get(billing.row_no, []):
+            grsi = clean_text(record.get("mit_number"))
+            if grsi == truth and strict_model_match(
+                billing.tip,
+                billing.model,
+                record.get("mit_notation"),
+                record.get("mi_modification"),
+            ):
+                signature = (
+                    grsi,
+                    clean_text(record.get("mit_notation")),
+                    clean_text(record.get("mi_modification")),
+                )
+                signatures[signature].add(pair)
+    return signatures
+
+
+def load_registry_serials(
+    client: ClickHouseClient,
+    billing_rows: Sequence[BillingRow],
+    matches: object,
+) -> object:
+    """Download the unique full-snapshot serials needed by conflict models."""
+
+    _, by_row, trusted, pair_labels = resolve_choices(billing_rows, matches)
+    signatures = _training_signature_pairs(billing_rows, by_row, trusted, pair_labels)
+    if not signatures:
+        return pa.table(
+            {
+                "mit_number": pa.array([], type=pa.string()),
+                "mit_notation": pa.array([], type=pa.string()),
+                "mi_modification": pa.array([], type=pa.string()),
+                "mi_number": pa.array([], type=pa.string()),
+            }
+        )
+    logger.info("loading full serial series for %d exact signatures", len(signatures))
+    payload = client.query(
+        registry_serials_query(client.settings.db, list(signatures)), fmt="Parquet"
+    )
+    return pq.read_table(io.BytesIO(payload))
+
+
 def self_check(
     billing_rows: Sequence[BillingRow],
     trusted: Mapping[int, str],
@@ -992,6 +1316,8 @@ def self_check(
     pair_candidates: Mapping[tuple[str, str], Sequence[Candidate]],
     evidence: SerialEvidence,
     numeric_evidence: NumericSeriesEvidence,
+    alias_numeric_evidence: NumericSeriesEvidence,
+    registry_numeric_evidence: RegistryNumericSeriesEvidence | None = None,
 ) -> dict:
     """Leave-one-out check of model inference on strict serial+model labels."""
 
@@ -1012,6 +1338,11 @@ def self_check(
         else:
             choice = _model_choice(pair_candidates.get(key, []))
         choice = numeric_evidence.audit(billing, choice, leave_one_out=True)
+        choice = alias_numeric_evidence.audit(billing, choice, leave_one_out=True)
+        if registry_numeric_evidence is not None:
+            choice = registry_numeric_evidence.audit(
+                billing, choice, leave_one_out=True
+            )
         method = choice.method
         predicted = choice.grsi
         counts[f"{method}_total"] += 1
@@ -1053,7 +1384,11 @@ class Resolution:
 
 
 def resolve_rows(
-    billing_rows: Sequence[BillingRow], matches: object, index: ModelIndex
+    billing_rows: Sequence[BillingRow],
+    matches: object,
+    index: ModelIndex,
+    *,
+    registry_serials: object | None = None,
 ) -> Resolution:
     """Resolve every billing row and render the three additional result sheets."""
 
@@ -1067,6 +1402,16 @@ def resolve_rows(
     }
     evidence = SerialEvidence(billing_rows, trusted, pair_labels)
     numeric_evidence = NumericSeriesEvidence(billing_rows, trusted)
+    alias_numeric_evidence = NumericSeriesEvidence(
+        billing_rows, trusted, scope="model_alias"
+    )
+    registry_numeric_evidence = (
+        RegistryNumericSeriesEvidence(
+            billing_rows, by_row, trusted, pair_labels, registry_serials
+        )
+        if registry_serials is not None
+        else None
+    )
 
     choices: dict[int, Choice] = {}
     for billing in billing_rows:
@@ -1082,12 +1427,18 @@ def resolve_rows(
             choices[billing.row_no] = direct
             continue
         if direct is not None and direct.method == "serial_model_ambiguous":
-            choices[billing.row_no] = direct
+            choices[billing.row_no] = _raw_serial_history_choice(
+                billing, direct, by_row.get(billing.row_no, [])
+            )
             continue
         labels = pair_labels.get(pair_key(billing), Counter())
         if labels:
             choice = evidence.choice(billing, labels)
-            choices[billing.row_no] = numeric_evidence.audit(billing, choice)
+            choice = numeric_evidence.audit(billing, choice)
+            choice = alias_numeric_evidence.audit(billing, choice)
+            if registry_numeric_evidence is not None:
+                choice = registry_numeric_evidence.audit(billing, choice)
+            choices[billing.row_no] = choice
             continue
         model_choice = _model_choice(pair_candidates.get(pair_key(billing), []))
         if model_choice.grsi:
@@ -1155,6 +1506,7 @@ def resolve_rows(
                 billing.tip,
                 billing.model,
                 choice.grsi,
+                notation,
                 choice.status,
                 choice.confidence,
                 choice.method,
@@ -1162,7 +1514,6 @@ def resolve_rows(
                 choice.equivalent_count,
                 ", ".join(choice.alternatives),
                 registry.title,
-                notation,
                 short_maker(registry.maker),
                 registry.status,
                 len(by_row.get(billing.row_no, [])),
@@ -1215,7 +1566,15 @@ def resolve_rows(
         pair_candidates,
         evidence,
         numeric_evidence,
+        alias_numeric_evidence,
+        registry_numeric_evidence,
     )
+    historical_audit = {
+        "numeric_series": numeric_evidence.report(),
+        "numeric_aliases": alias_numeric_evidence.report(),
+    }
+    if registry_numeric_evidence is not None:
+        historical_audit["registry_series"] = registry_numeric_evidence.report()
     report = {
         "rows": len(billing_rows),
         "unique_type_models": len(pair_order),
@@ -1226,7 +1585,7 @@ def resolve_rows(
         "status": dict(sorted(status_counts.items())),
         "confidence": dict(sorted(confidence_counts.items())),
         "methods": dict(sorted(method_counts.items())),
-        "historical_audit": {"numeric_series": numeric_evidence.report()},
+        "historical_audit": historical_audit,
         "self_check": check,
     }
 
@@ -1254,6 +1613,31 @@ def resolve_rows(
             ),
         ]
     )
+    alias_report = alias_numeric_evidence.report()
+    alias_validation = alias_report["validation"]
+    summary_rows.append(
+        [
+            "Исторический ГРСИ: ряды нормализованных моделей",
+            f"{alias_validation['correct']}/{alias_validation['total']}",
+            (
+                f"доля: {alias_validation['rate']}; принято кандидатов: "
+                f"{alias_report['accepted_candidates']}"
+            ),
+        ]
+    )
+    if registry_numeric_evidence is not None:
+        registry_report = registry_numeric_evidence.report()
+        registry_validation = registry_report["validation"]
+        summary_rows.append(
+            [
+                "Исторический ГРСИ: полные ряды Аршина",
+                f"{registry_validation['correct']}/{registry_validation['total']}",
+                (
+                    f"доля: {registry_validation['rate']}; принято кандидатов: "
+                    f"{registry_report['accepted_candidates']}"
+                ),
+            ]
+        )
     summary_rows.append(
         ["Самопроверка", "", "leave-one-out на строгих serial+model метках"]
     )
@@ -1285,6 +1669,21 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--matches-parquet",
         metavar="FILE.parquet",
         help="reuse a previous match answer instead of uploading/querying billing",
+    )
+    parser.add_argument(
+        "--full-series",
+        action="store_true",
+        help="train conflict series on exact signatures from the whole snapshot",
+    )
+    parser.add_argument(
+        "--series-parquet",
+        metavar="FILE.parquet",
+        help="reuse a previous --full-series answer instead of querying it again",
+    )
+    parser.add_argument(
+        "--series-out",
+        metavar="FILE.parquet",
+        help="save the --full-series answer for a later --series-parquet run",
     )
     parser.add_argument("--json", action="store_true", help="machine-readable report")
     parser.add_argument("--dry-run", action="store_true", help="read the workbook only")
@@ -1346,6 +1745,28 @@ def run(args: argparse.Namespace, settings: Settings | None = None) -> int:
         matches, query_report = run_match(client, run_id)
         match_report.update(query_report)
 
+    if getattr(args, "series_out", None) and (
+        getattr(args, "series_parquet", None) or not getattr(args, "full_series", False)
+    ):
+        raise ResolveError(
+            "--series-out requires --full-series without --series-parquet"
+        )
+    registry_serials = None
+    if getattr(args, "series_parquet", None):
+        registry_serials = pq.read_table(args.series_parquet)
+        match_report["series_source"] = args.series_parquet
+    elif getattr(args, "full_series", False):
+        registry_serials = load_registry_serials(client, extract.rows, matches)
+    if registry_serials is not None and getattr(args, "series_out", None):
+        pq.write_table(registry_serials, args.series_out)
+        match_report["series_out"] = args.series_out
+    if registry_serials is not None:
+        match_report["series_records"] = (
+            int(registry_serials.num_rows)
+            if hasattr(registry_serials, "num_rows")
+            else len(registry_serials)
+        )
+
     logger.info("building the GRSI model dictionary")
     registry_rows, dictionary_rows = load_model_tables(client)
     index = ModelIndex(registry_rows, dictionary_rows)
@@ -1354,7 +1775,9 @@ def run(args: argparse.Namespace, settings: Settings | None = None) -> int:
         len(registry_rows),
         len(index.entries),
     )
-    resolution = resolve_rows(extract.rows, matches, index)
+    resolution = resolve_rows(
+        extract.rows, matches, index, registry_serials=registry_serials
+    )
 
     sheets = [
         SheetSpec(

@@ -106,7 +106,7 @@ arshin-match selftest --json                      # end-to-end проверка 
 | `ARSHIN_COOKIE` | пусто | `session-cookie=...`, если exporter его требует |
 | `ARSHIN_EXPORTER_URL` | `https://fgis.gost.ru/fundmetrology/exporter/poverki/` | страница выгрузки |
 | `ARSHIN_GRSI_URL` | `https://fgis.gost.ru/fundmetrology/api/registry/4/data` | JSON API реестра ГРСИ (команда `grsi`) |
-| `ARSHIN_HTTP_TIMEOUT` | `60` | таймаут запросов к БД, сек |
+| `ARSHIN_HTTP_TIMEOUT` | `180` | таймаут запросов к БД, сек |
 
 ## Документация
 
