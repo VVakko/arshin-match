@@ -216,7 +216,8 @@ a fully loaded `arshin.poverki` (250/250).
   «СЕ 101» no longer hides a real agreement. `Однозначность` = number of
   distinct registry numbers among the row's candidates (1 = the serial
   identifies one type; > 1 = the join is ambiguous); `Основание выбора`
-  states the agreement explicitly («модель совпала»/«модель не совпала»).
+  states only the model verdict («модель совпала»/«модель не совпала»),
+  validity lives in «Пригоден».
   The meter criterion reads `mit_title`
   (the title the filter saw); «Наименование» shows the `grsi` title exactly as
   on «Аршин». Rows without any hit keep the result columns empty with

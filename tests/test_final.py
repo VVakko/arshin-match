@@ -308,11 +308,11 @@ def test_picked_values_and_reason():
     assert row1[10] == DateCell(dt.date(2034, 5, 1))
     assert row1[11] == 1
     assert row1[12] == 2  # two distinct registry numbers among candidates
-    assert row1[13] == "действующая, модель совпала"
+    assert row1[13] == "модель совпала"
     row2 = rows[1]
     assert row2[11] == 0
     assert row2[12] == 1
-    assert row2[13] == "последняя поверка, модель не совпала"
+    assert row2[13] == "модель не совпала"
 
 
 def test_order_follows_billing_rows():
@@ -338,7 +338,7 @@ def test_pyarrow_table_input():
     assert rows[0][5] == "1-1"
     assert rows[0][11] == 0  # valid_date NULL -> Пригоден 0
     assert rows[0][12] == 1  # one candidate, one registry number
-    assert rows[0][13] == "последняя поверка, модель не совпала"
+    assert rows[0][13] == "модель не совпала"
 
 
 def test_read_billing_integration_row_count():
@@ -410,11 +410,11 @@ def test_row_values_and_date_formats(tmp_path):
     assert _cell(out, "K2").number_format == DATE_FMT
     assert _cell(out, "L2").value == 1
     assert _cell(out, "M2").value == 2  # «Однозначность»: two registry numbers
-    assert _cell(out, "N2").value == "действующая, модель совпала"
+    assert _cell(out, "N2").value == "модель совпала"
     # row 3: expired -> Пригоден 0
     assert _cell(out, "L3").value == 0
     assert _cell(out, "M3").value == 1
-    assert _cell(out, "N3").value == "последняя поверка, модель не совпала"
+    assert _cell(out, "N3").value == "модель не совпала"
     # row 4: no hit -> empty result cells, reason only
     assert _cell(out, "C4").value == "999"
     for ref in ("F4", "G4", "H4", "I4", "J4", "K4", "L4", "M4"):

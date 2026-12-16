@@ -19,8 +19,9 @@ maximum over the priority tuple:
 The «Однозначность» column counts the distinct registry numbers among
 all candidate records of the serial: 1 means the serial identifies one
 type, > 1 means the join is ambiguous and the chosen row is a guess.
-The reason column states the model agreement explicitly
-(«модель совпала»/«модель не совпала»).
+The reason column states only the model verdict («модель совпала»/
+«модель не совпала»); whether the verification is still valid is the
+«Пригоден» column's job.
 
 The meter criterion reads ``mit_title`` — the title the calibrated filter
 (AGENTS.md "Matching rules") saw; the «Наименование» column shows
@@ -60,7 +61,7 @@ FINAL_HEADERS = (
     "Основание выбора",
 )
 
-FINAL_WIDTHS = (11, 17, 16, 24, 40, 12, 80, 26, 46, 12, 12, 10, 14, 30)
+FINAL_WIDTHS = (11, 17, 16, 24, 40, 12, 80, 26, 46, 12, 12, 10, 14, 18)
 
 # Reason for a billing row the matching query returned nothing for.
 NO_HIT = "нет совпадений"
@@ -222,8 +223,7 @@ def build_final_rows(
                 DateCell(valid) if valid else "",
                 1 if is_valid else 0,
                 ambiguity,
-                ("действующая" if is_valid else "последняя поверка")
-                + (", модель совпала" if matched else ", модель не совпала"),
+                "модель совпала" if matched else "модель не совпала",
             ]
         )
         rows.append(row)
