@@ -54,6 +54,11 @@ SUBCOMMANDS = (
     ),
     ("match", "arshin_match.match", "match a billing XLSX against the database"),
     (
+        "resolve",
+        "arshin_match.resolve",
+        "assign GRSI numbers using serial and billing-model evidence",
+    ),
+    (
         "update",
         "arshin_match.update",
         "download -> to-parquet -> load --reset -> doctor",

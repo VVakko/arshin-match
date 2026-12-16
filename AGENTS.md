@@ -191,6 +191,54 @@ a fully loaded `arshin.poverki` (250/250).
 5. Reference on the historical 50 000-row billing export: ~60k records,
    ~29.6k billing rows with a hit.
 
+## Model-based GRSI resolution (`resolve`)
+
+`arshin-match resolve` is a separate layer and **does not change the calibrated
+`match` rules above**. A GRSI number identifies the instrument type, so rows
+without a usable serial hit can be resolved from billing `Тип ПУ` + `Модель`.
+The resolver aggregates the electricity subset of `poverki` into
+`mit_notation + mi_modification -> mit_number` (with verification/serial
+counts) and indexes it together with `arshin.grsi.notation`, including
+comma/semicolon-separated designation aliases. Matching runs once per unique
+billing type/model pair, not per row.
+
+Evidence order: strict serial+model agreement (`serial_model`, high) → one
+GRSI confirmed by other serials of exactly the same raw type/model pair
+(`model_serial_consensus`, high) → calibrated serial-prefix/model-majority
+evidence (`serial_prefix`, high; `model_serial_majority`, medium) → one best
+model candidate with at least five verifications (`model_unique`, medium).
+A prefix needs three other serials and >=98% dominance (length 4..10); a
+whole-model majority needs ten serials and >=98% dominance. Both leave-one-out
+self-check and production use these same thresholds. Sparse unique candidates
+(<5 verifications), equal-quality historical registrations, weak prefixes and
+unconfirmed serial collisions are filled but marked `проверить` with low
+confidence and alternatives (`model_sparse`, `model_ambiguous`,
+`serial_model_ambiguous`, `model_serial_conflict`). Calculation rows (`Нет ПУ`,
+`Бесприборное потребление`, `Процент от старшей ТУ`) receive no GRSI.
+
+Model normalization uses `cmp_key`, folds Latin O/zero and removes generic
+modification prefixes. Strict serial labels must preserve differentiating
+suffixes: the six-character `model_match` shortcut is deliberately **not**
+used (`ЦЭ2727А` != `ЦЭ2727У`). Exact modification > exact designation >
+longest model prefix > weak type prefix. Support counts only break ties after
+designation quality; they never make a candidate confirmed.
+
+Output adds «ГРСИ» (one row per billing row: number, status, confidence,
+method, reason, alternatives), «Кандидаты ГРСИ» (up to five candidates per
+unique model, for grouped manual review) and «Сводка ГРСИ» alongside the usual
+«Аршин»/«Финал». The JSON/report includes a leave-one-out self-check against
+strict serial+model labels; it measures internal consistency and is not an
+independent FGIS API accuracy benchmark. See `docs/RESOLVE.md`.
+`--matches-parquet` reuses a saved `match` answer without re-uploading billing.
+
+Full 259 757-row calibration/verification run (snapshot 20261201): serial hits
+144 593; GRSI filled for 256 898 (98.90%), of which 158 416 (60.99%) are
+`авто`, 98 482 are review candidates, 2 668 are non-meters and only 191 have no
+candidate. Leave-one-out rates: consensus 99.91%, serial prefix 99.75%, model
+majority 96.31%, supported unique model 98.59%; review-only conflict/ambiguous
+methods are deliberately much weaker. Exact counts and limits are in
+`docs/RESOLVE.md`.
+
 ## Result format (XLSX)
 
 * Sheet **`Аршин`** — 19 columns: `№ строки, Номер договора, Код объекта, ID,
@@ -312,6 +360,7 @@ src/arshin_match/
   load.py              parquet → ClickHouse, --reset via EXCHANGE TABLES
   grsi.py              ГРСИ registry JSON API → parquet → load via EXCHANGE TABLES
   match.py             XLSX → temp table → matching query
+  resolve.py           serial + model GRSI resolver, confidence levels, self-check
   xlsxwrite.py         generic sheet writer + «Аршин» (XML edit + openpyxl ref)
   final.py             «Финал» sheet: one row per billing row (priority tuple)
   selftest.py          offline end-to-end check: generated 10k-row fixture → load → match

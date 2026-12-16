@@ -52,6 +52,9 @@ arshin-match match --in billing.xlsx --out result.xlsx
 
 В результате `match` в `result.xlsx` появятся листы `Аршин` (все найденные
 поверки) и `Финал` (одна строка на строку биллинга); исходный файл не меняется.
+Команда `resolve` дополнительно восстанавливает ГРСИ по типу и модели для строк
+без серийного совпадения, а неоднозначные исторические регистрации выдаёт с
+альтернативами и статусом «проверить» (подробности — `docs/RESOLVE.md`).
 
 ## Команды
 
@@ -64,11 +67,12 @@ arshin-match match --in billing.xlsx --out result.xlsx
 | `arshin-match grsi [--out DIR] [--skip-download] [--no-load]` | выгрузить реестр ГРСИ из JSON API (208 страниц по 500 записей) → parquet + `manifest.json` → загрузка в `arshin.grsi` (staging + `EXCHANGE`); питает колонки «Наименование» и «Производитель» |
 | `arshin-match update [--date YYYYMMDD] [--force]` | полный цикл `download → to-parquet → load --reset → doctor` с отчётом |
 | `arshin-match match --in BILLING.xlsx [--sheet Биллинг] [--out RESULT.xlsx] [--columns-map MAP.json]` | сопоставить ПУ из биллинговой выгрузки с базой поверок; в файл `--out` пишет листы `Аршин` и `Финал`, исходный файл не меняется |
+| `arshin-match resolve --in BILLING.xlsx [--out RESULT.xlsx] [--matches-parquet FILE]` | дополнительно восстановить ГРСИ по типу/модели; добавляет листы `ГРСИ`, `Кандидаты ГРСИ` и `Сводка ГРСИ`, спорные дубли помечает «проверить» |
 | `arshin-match stats [--top N]` | строк, партиции, годы, размер, топ ГРСИ (`--top` — сколько № ГРСИ в топе, по умолчанию 10) |
 | `arshin-match selftest [--fixture DIR]` | end-to-end без сети: фикстура 10 000 строк → загрузка → матч 100 ПУ → сверка с ожидаемым; плюс инвариант `data/sample.xlsx` — 250 из 250 попаданий (пропускается при пустой `poverki`) |
 
 Общие флаги: `--json` (машинночитаемый отчёт) и `--verbose` у всех команд,
-`--dry-run` — у `download`, `to-parquet`, `grsi`, `update` и `match`
+`--dry-run` — у `download`, `to-parquet`, `grsi`, `update`, `match` и `resolve`
 (напечатать план или сводку по файлу, ничего не выполняя).
 
 Примеры:
@@ -80,6 +84,7 @@ arshin-match load --dataset data/poverki_parquet --reset
 arshin-match grsi --dry-run                     # план выгрузки реестра без сети
 arshin-match grsi --skip-download               # загрузка уже скачанного parquet в БД
 arshin-match match --in billing.xlsx --sheet Биллинг --out result.xlsx --json
+arshin-match resolve --in billing.xlsx --out result.grsi.xlsx --json
 arshin-match stats --json
 arshin-match selftest --json                      # end-to-end проверка на фикстурах
 ```
@@ -110,6 +115,7 @@ arshin-match selftest --json                      # end-to-end проверка 
 * `docs/DATA.md` — что за слепок: страница exporter, размер, md5, прокси, кука;
   реестр ГРСИ (команда `grsi`);
 * `docs/RULES.md` — правила сопоставления и чем они откалиброваны;
+* `docs/RESOLVE.md` — восстановление ГРСИ по модели, уровни уверенности и самопроверка;
 * `docs/RUNLOG.md` — журнал замеров полного прогона `update`.
 
 ## Разработка
