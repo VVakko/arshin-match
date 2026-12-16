@@ -1,12 +1,12 @@
 """Tests for the «Финал» sheet: one row per billing row.
 
-The priority tuple is calibrated against the historical reference
-(``pick_final_row.py``): a meter beats АИИС/test installations, a valid
-verification beats an expired one, the freshest date wins, agreement with
-the billing «Тип ПУ»/«Модель» breaks ties, and the registry number plus
-modification make the choice deterministic.  The written sheet is read back
-with ``openpyxl`` and compared with the expected values and formats; the
-foreign parts of the source workbook must survive byte-for-byte.
+The priority tuple: a meter beats АИИС/test installations, a record whose
+type agrees with the billing «Тип ПУ»/«Модель» beats a serial-number
+collision with another type, a valid verification beats an expired one,
+the freshest date wins, and the registry number plus modification make the
+choice deterministic.  The written sheet is read back with ``openpyxl``
+and compared with the expected values and formats; the foreign parts of
+the source workbook must survive byte-for-byte.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from arshin_match.final import (
     FINAL_HEADERS,
     NO_HIT,
     build_final_rows,
+    cmp_key,
     final_key,
     is_meter,
     model_match,
@@ -183,6 +184,27 @@ def test_model_match_beats_registry_number():
     assert best["vri_id"] == "match"
 
 
+def test_model_match_beats_valid_and_fresh():
+    """A matching type describes the billed meter; a non-matching record
+    is a serial collision with another device and must not win on date."""
+    matching_expired = rec(
+        vri_id="match",
+        mit_notation="СМ40x",
+        verification_date=dt.date(2020, 1, 1),
+        valid_date=dt.date(2022, 1, 1),
+    )
+    other_valid = rec(
+        vri_id="other",
+        mit_notation="ИКС-300",
+        verification_date=dt.date(2026, 1, 1),
+        valid_date=dt.date(2032, 1, 1),
+    )
+    best = pick_final_record(
+        [other_valid, matching_expired], tip="СМ40x-07", today=TODAY
+    )
+    assert best["vri_id"] == "match"
+
+
 def test_deterministic_tiebreak_by_number_and_modification():
     a = rec(vri_id="a", mit_number="11111-11", mi_modification="A")
     b = rec(vri_id="b", mit_number="22222-22", mi_modification="B")
@@ -239,10 +261,22 @@ def test_is_meter(title, expected):
         ("СЕ101", "НАРТИС-И300-W132", "", "НАРТИС-И300", True),
         ("АБВГД", "", "АБВ", "", False),  # designation shorter than 4
         ("СЕ 101", "", "СЕ101", "", True),  # whitespace stripped
+        # registry dirt must not hide a real agreement (cmp_key):
+        ("МИРТЕК-32-РУ", "Миртек-32-РУ-W32-A0.5R1", '"МИРТЕК-32-РУ"', "", True),
+        ("СЕ 101", "CE101 R5.1 145 M6", "СЕ 101", "", True),  # Cyrillic/Latin Е
+        ("CE 101", "", "СЕ 101", "", True),  # Cyrillic/Latin С
+        ("СМ40x", "SM402DS-22A43R45", "СМ40x", "", True),  # СМ ↔ SM
+        ("СОЛО", "СОЛО", "Меркурий 201", "Меркурий 201.5", False),  # real mismatch
     ],
 )
 def test_model_match(tip, model, notation, modification, expected):
     assert model_match(tip, model, notation, modification) is expected
+
+
+def test_cmp_key_folds_quotes_homoglyphs_and_yo():
+    assert cmp_key('"МИРТЕК-32-РУ"') == cmp_key("МИРТЕК 32 РУ")
+    assert cmp_key("СЕ 101") == cmp_key("CE101")
+    assert cmp_key("СЧЁТЧИК") == cmp_key("Счетчик")
 
 
 # -- row building ----------------------------------------------------------------
@@ -258,8 +292,8 @@ def test_no_hit_row_is_empty_with_reason():
     rows = build_final_rows(BILLING, MATCHES, today=TODAY)
     row3 = rows[2]
     assert row3[:5] == [3, "Д-3", "999", "", ""]
-    assert row3[5:12] == [""] * 7
-    assert row3[12] == NO_HIT
+    assert row3[5:13] == [""] * 8
+    assert row3[13] == NO_HIT
 
 
 def test_picked_values_and_reason():
@@ -273,10 +307,12 @@ def test_picked_values_and_reason():
     assert row1[9] == DateCell(dt.date(2024, 5, 1))
     assert row1[10] == DateCell(dt.date(2034, 5, 1))
     assert row1[11] == 1
-    assert row1[12] == "действующая, модель совпала"
+    assert row1[12] == 2  # two distinct registry numbers among candidates
+    assert row1[13] == "действующая, модель совпала"
     row2 = rows[1]
     assert row2[11] == 0
-    assert row2[12] == "последняя поверка"
+    assert row2[12] == 1
+    assert row2[13] == "последняя поверка, модель не совпала"
 
 
 def test_order_follows_billing_rows():
@@ -301,7 +337,8 @@ def test_pyarrow_table_input():
     assert len(rows) == 1
     assert rows[0][5] == "1-1"
     assert rows[0][11] == 0  # valid_date NULL -> Пригоден 0
-    assert rows[0][12] == "последняя поверка"
+    assert rows[0][12] == 1  # one candidate, one registry number
+    assert rows[0][13] == "последняя поверка, модель не совпала"
 
 
 def test_read_billing_integration_row_count():
@@ -372,15 +409,17 @@ def test_row_values_and_date_formats(tmp_path):
     assert _cell(out, "K2").value == dt.datetime(2034, 5, 1, 0, 0)
     assert _cell(out, "K2").number_format == DATE_FMT
     assert _cell(out, "L2").value == 1
-    assert _cell(out, "M2").value == "действующая, модель совпала"
+    assert _cell(out, "M2").value == 2  # «Однозначность»: two registry numbers
+    assert _cell(out, "N2").value == "действующая, модель совпала"
     # row 3: expired -> Пригоден 0
     assert _cell(out, "L3").value == 0
-    assert _cell(out, "M3").value == "последняя поверка"
+    assert _cell(out, "M3").value == 1
+    assert _cell(out, "N3").value == "последняя поверка, модель не совпала"
     # row 4: no hit -> empty result cells, reason only
     assert _cell(out, "C4").value == "999"
-    for ref in ("F4", "G4", "H4", "I4", "J4", "K4", "L4"):
+    for ref in ("F4", "G4", "H4", "I4", "J4", "K4", "L4", "M4"):
         assert _cell(out, ref).value is None, ref
-    assert _cell(out, "M4").value == NO_HIT
+    assert _cell(out, "N4").value == NO_HIT
 
 
 def test_foreign_parts_preserved_byte_for_byte(tmp_path):

@@ -245,10 +245,12 @@ def test_final_sheet_one_row_per_billing_row(tmp_path, stub):
         8,
     ]
     assert final["F2"].value == "79430-20"  # the meter, not the АИИС
-    assert final["M2"].value == "действующая, модель совпала"
+    assert final["M2"].value == 2  # two registry numbers among candidates
+    assert final["N2"].value == "действующая, модель совпала"
     assert final["F3"].value == "22222-20"
-    assert final["M3"].value == "последняя поверка"
-    reasons = [final.cell(row=r, column=13).value for r in range(2, 9)]
+    assert final["M3"].value == 1
+    assert final["N3"].value == "последняя поверка, модель не совпала"
+    reasons = [final.cell(row=r, column=14).value for r in range(2, 9)]
     assert reasons.count(NO_HIT) == 5
 
 

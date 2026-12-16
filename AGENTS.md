@@ -202,10 +202,22 @@ a fully loaded `arshin.poverki` (250/250).
   billing sheet; «Пригоден» = `valid_date >= today`; date formats `mm-dd-yy`
   and `m/d/yy h:mm`; control characters `[\x00-\x08\x0b-\x0c\x0e-\x1f]` are
   stripped.
-* Sheet **`Финал`** — one row per billing row: maximum by the tuple (a meter
-  beats АИИС/test installations → valid verification → freshest date →
-  designation/modification match against «Тип ПУ»/«Модель» → registry number
-  and modification for determinism). The meter criterion reads `mit_title`
+* Sheet **`Финал`** — 14 columns (the 12 result columns plus `Однозначность`
+  and `Основание выбора`), one row per billing row: maximum by the tuple
+  (a meter beats АИИС/test installations → designation/modification match
+  against «Тип ПУ»/«Модель» → valid verification → freshest date → registry
+  number and modification for determinism). Model agreement outranks
+  validity and date because a non-matching record is a serial-number
+  collision with a different device (short serials collide across
+  manufacturers in the 582M-row registry), not the billed meter's own
+  verification. `model_match` compares through `cmp_key` (punctuation and
+  quotes stripped, `Ё`→`Е`, Cyrillic/Latin homoglyphs А В Е К М Н О Р С Т У Х
+  folded to Latin), so registry dirt like `"МИРТЕК-32-РУ"` or `CE101` vs
+  «СЕ 101» no longer hides a real agreement. `Однозначность` = number of
+  distinct registry numbers among the row's candidates (1 = the serial
+  identifies one type; > 1 = the join is ambiguous); `Основание выбора`
+  states the agreement explicitly («модель совпала»/«модель не совпала»).
+  The meter criterion reads `mit_title`
   (the title the filter saw); «Наименование» shows the `grsi` title exactly as
   on «Аршин». Rows without any hit keep the result columns empty with
   «нет совпадений» as the reason, so the sheet has exactly as many rows as

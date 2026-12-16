@@ -2,16 +2,25 @@
 
 The matching answer holds several verification records per billing row;
 «Финал» compresses them to a single row per billing row by taking the
-maximum over the calibrated priority tuple (the historical reference
-``pick_final_row.py``):
+maximum over the priority tuple:
 
 0. meter-likeness — a «Счетчик»/«Счётчик» title beats АИИС and test
    installations («Установки для поверки счетчиков» and the like);
-1. a currently valid verification beats an expired one;
-2. the freshest verification date;
-3. agreement of the designation/modification with the billing
-   «Тип ПУ»/«Модель»;
+1. agreement of the designation/modification with the billing
+   «Тип ПУ»/«Модель» — a record whose type matches the billing card
+   describes the billed meter, a non-matching one is a serial-number
+   collision with some other device (short serials collide across
+   manufacturers in the 582M-row registry), so it must not outrank the
+   billed type on date alone;
+2. a currently valid verification beats an expired one;
+3. the freshest verification date;
 4. determinism: registry number, then modification (ascending in the key).
+
+The «Однозначность» column counts the distinct registry numbers among
+all candidate records of the serial: 1 means the serial identifies one
+type, > 1 means the join is ambiguous and the chosen row is a guess.
+The reason column states the model agreement explicitly
+(«модель совпала»/«модель не совпала»).
 
 The meter criterion reads ``mit_title`` — the title the calibrated filter
 (AGENTS.md "Matching rules") saw; the «Наименование» column shows
@@ -47,10 +56,11 @@ FINAL_HEADERS = (
     "Дата поверки",
     "Действ. до",
     "Пригоден",
+    "Однозначность",
     "Основание выбора",
 )
 
-FINAL_WIDTHS = (11, 17, 16, 24, 40, 12, 80, 26, 46, 12, 12, 10, 30)
+FINAL_WIDTHS = (11, 17, 16, 24, 40, 12, 80, 26, 46, 12, 12, 10, 14, 30)
 
 # Reason for a billing row the matching query returned nothing for.
 NO_HIT = "нет совпадений"
@@ -73,6 +83,26 @@ def is_meter(title: object) -> bool:
     return norm_key(title).startswith(_METER_PREFIXES)
 
 
+# Cyrillic letters that collide with Latin ones in real registry strings
+# («СЕ 101» vs «CE101», «СМ40x» vs «SM402DS»); folded to Latin for
+# comparison so a real agreement is not lost on the alphabet mix-up.
+_HOMOGLYPHS = str.maketrans(dict(zip("АВЕКМНОРСТУХ", "ABEKMHOPCTYX", strict=True)))
+
+_NON_ALNUM_RE = re.compile(r"[^A-Z0-9А-Я]")
+
+
+def cmp_key(value: object) -> str:
+    """Aggressive comparison key for model strings.
+
+    :func:`norm_key` plus «Ё»→«Е», Cyrillic/Latin homoglyph folding and
+    punctuation removal, so registry dirt (quoted designations like
+    ``"МИРТЕК-32-РУ"``, ``CE101`` vs «СЕ 101») stops hiding a real
+    agreement between the registry type and the billing card.
+    """
+    folded = norm_key(value).replace("Ё", "Е").translate(_HOMOGLYPHS)
+    return _NON_ALNUM_RE.sub("", folded)
+
+
 def model_match(
     tip: object, model: object, notation: object, modification: object
 ) -> bool:
@@ -80,10 +110,12 @@ def model_match(
 
     Designation: at least 4 significant characters and its first 6 start
     «Тип ПУ» or «Модель»; modification: at least 6 characters and its first
-    6 start «Модель» (reference ``model_match``).
+    6 start «Модель» (reference ``model_match``).  Both sides go through
+    :func:`cmp_key` first (quotes, punctuation, Ё and Latin/Cyrillic
+    look-alikes are neutralized).
     """
-    nt, md = norm_key(notation), norm_key(modification)
-    t, m = norm_key(tip), norm_key(model)
+    nt, md = cmp_key(notation), cmp_key(modification)
+    t, m = cmp_key(tip), cmp_key(model)
     if len(nt) >= 4 and (t.startswith(nt[:6]) or m.startswith(nt[:6])):
         return True
     if len(md) >= 6 and m.startswith(md[:6]):
@@ -104,11 +136,11 @@ def final_key(
     valid = _as_date(record.get("valid_date"))
     return (
         is_meter(record.get("mit_title")),
-        bool(valid and valid >= today),
-        verification or dt.date.min,
         model_match(
             tip, model, record.get("mit_notation"), record.get("mi_modification")
         ),
+        bool(valid and valid >= today),
+        verification or dt.date.min,
         clean_text(record.get("mit_number")),
         clean_text(record.get("mi_modification")),
     )
@@ -167,7 +199,7 @@ def build_final_rows(
         ]
         records = by_row.get(row_no)
         if not records:
-            row.extend(["", "", "", "", "", "", "", NO_HIT])
+            row.extend(["", "", "", "", "", "", "", "", NO_HIT])
             rows.append(row)
             continue
         best = pick_final_record(records, tip=tip, model=model, today=today)
@@ -177,6 +209,9 @@ def build_final_rows(
         matched = model_match(
             tip, model, best.get("mit_notation"), best.get("mi_modification")
         )
+        # distinct registry numbers among all candidates: 1 = the serial
+        # identifies one type, > 1 = the join is ambiguous.
+        ambiguity = len({clean_text(r.get("mit_number")) for r in records})
         row.extend(
             [
                 clean_text(best.get("mit_number")),
@@ -186,8 +221,9 @@ def build_final_rows(
                 DateCell(verification) if verification else "",
                 DateCell(valid) if valid else "",
                 1 if is_valid else 0,
+                ambiguity,
                 ("действующая" if is_valid else "последняя поверка")
-                + (", модель совпала" if matched else ""),
+                + (", модель совпала" if matched else ", модель не совпала"),
             ]
         )
         rows.append(row)
