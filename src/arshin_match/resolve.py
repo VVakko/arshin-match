@@ -21,6 +21,8 @@ Evidence levels in the output sheet «ГРСИ»:
   type/model agree on one GRSI number;
 * ``serial_prefix`` / ``model_serial_majority`` — calibrated serial-series or
   >=98% model-majority evidence;
+* ``serial_numeric_series`` — a bracketed numeric serial run whose historical
+  candidate passed per-model leave-one-serial-out validation;
 * ``model_unique`` — one best model candidate with at least five verifications;
 * ``model_ambiguous`` / ``serial_model_ambiguous`` — a best guess among
   equivalent registrations, requiring review;
@@ -43,6 +45,7 @@ import json
 import logging
 import re
 import sys
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -692,6 +695,223 @@ class SerialEvidence:
         )
 
 
+class NumericSeriesEvidence:
+    """Recover historical GRSI numbers inside validated numeric serial runs.
+
+    The training labels are strict serial+model matches, deduplicated by the
+    original serial (leading zeros retained).  A decision needs ten nearest
+    numeric serials with one unanimous GRSI, and the target must lie inside
+    their numeric range: the rule interpolates a known series but deliberately
+    does not extrapolate it to a new one.
+
+    Each raw billing type/model pair and predicted GRSI is accepted separately.
+    Acceptance requires at least ten training serials for that GRSI and at
+    least twenty leave-one-serial-out predictions with >=99.5% agreement.  The
+    rule is offered only when the existing prefix/model-majority evidence has
+    already returned ``model_serial_conflict``; existing automatic choices keep
+    their precedence.
+    """
+
+    NEAREST = 10
+    MIN_VALIDATION = 20
+    MIN_CANDIDATE_SERIALS = 10
+    MIN_VALIDATION_RATE = 0.995
+
+    def __init__(
+        self,
+        billing_rows: Sequence[BillingRow],
+        trusted: Mapping[int, str],
+    ) -> None:
+        grouped: dict[tuple[str, str], dict[str, set[str]]] = defaultdict(
+            lambda: defaultdict(set)
+        )
+        for billing in billing_rows:
+            grsi = trusted.get(billing.row_no)
+            serial = SerialEvidence._serial(billing.serial)
+            if grsi and serial.isdigit():
+                grouped[pair_key(billing)][serial].add(grsi)
+
+        self._models: dict[
+            tuple[str, str], tuple[list[int], list[tuple[int, str, str]]]
+        ] = {}
+        self._pair_labels: dict[tuple[str, str], set[str]] = {}
+        self._accepted: dict[tuple[tuple[str, str], str], dict[str, int]] = {}
+        self.training_serials = 0
+        self.validation = Counter()
+
+        for pair, serial_labels in grouped.items():
+            # One serial with contradictory strict labels is not a safe teacher.
+            labels = {
+                serial: next(iter(grsi_values))
+                for serial, grsi_values in serial_labels.items()
+                if len(grsi_values) == 1
+            }
+            if len(set(labels.values())) < 2 or len(labels) < self.NEAREST:
+                continue
+            values = sorted(
+                (int(serial), serial, grsi) for serial, grsi in labels.items()
+            )
+            model = ([value[0] for value in values], values)
+            self._models[pair] = model
+            self._pair_labels[pair] = set(labels.values())
+            self.training_serials += len(labels)
+
+            support = Counter(labels.values())
+            predictions: dict[str, Counter] = defaultdict(Counter)
+            for serial, truth in labels.items():
+                predicted, _ = self._nearest(model, serial, own=serial)
+                if predicted:
+                    predictions[predicted]["total"] += 1
+                    predictions[predicted]["correct"] += predicted == truth
+            for grsi, counts in predictions.items():
+                total = counts["total"]
+                correct = counts["correct"]
+                if (
+                    total >= self.MIN_VALIDATION
+                    and support[grsi] >= self.MIN_CANDIDATE_SERIALS
+                    and correct / total >= self.MIN_VALIDATION_RATE
+                ):
+                    self._accepted[(pair, grsi)] = {
+                        "total": total,
+                        "correct": correct,
+                        "serials": support[grsi],
+                    }
+                    self.validation["total"] += total
+                    self.validation["correct"] += correct
+
+    @classmethod
+    def _nearest(
+        cls,
+        model: tuple[list[int], list[tuple[int, str, str]]],
+        serial: str,
+        *,
+        own: str | None = None,
+    ) -> tuple[str, int]:
+        """Return a unanimous bracketed local decision and its support size."""
+
+        if not serial.isdigit():
+            return "", 0
+        numbers, values = model
+        target = int(serial)
+        position = bisect_left(numbers, target)
+        left = position - 1
+        right = position
+        nearest: list[tuple[int, str, str]] = []
+        distances: list[int] = []
+
+        while len(nearest) < cls.NEAREST and (left >= 0 or right < len(values)):
+            left_distance = abs(numbers[left] - target) if left >= 0 else None
+            right_distance = (
+                abs(numbers[right] - target) if right < len(values) else None
+            )
+            take_left = right_distance is None or (
+                left_distance is not None and left_distance <= right_distance
+            )
+            index = left if take_left else right
+            if take_left:
+                left -= 1
+            else:
+                right += 1
+            entry = values[index]
+            if entry[1] == own:
+                continue
+            nearest.append(entry)
+            distances.append(abs(entry[0] - target))
+
+        if len(nearest) < cls.NEAREST:
+            return "", 0
+        # A tie at the tenth distance is included in full.  A competing GRSI at
+        # exactly the same distance must not be hidden by an arbitrary tie-break.
+        boundary = distances[-1]
+        while left >= 0 and abs(numbers[left] - target) == boundary:
+            entry = values[left]
+            if entry[1] != own:
+                nearest.append(entry)
+            left -= 1
+        while right < len(values) and abs(numbers[right] - target) == boundary:
+            entry = values[right]
+            if entry[1] != own:
+                nearest.append(entry)
+            right += 1
+
+        labels = {entry[2] for entry in nearest}
+        if len(labels) != 1:
+            return "", 0
+        observed = [entry[0] for entry in nearest]
+        if not min(observed) <= target <= max(observed):
+            return "", 0
+        return next(iter(labels)), len(nearest)
+
+    def audit(
+        self,
+        billing: BillingRow,
+        current: Choice,
+        *,
+        leave_one_out: bool = False,
+    ) -> Choice:
+        """Promote only a validated historical-series decision, else keep review."""
+
+        if current.method != "model_serial_conflict":
+            return current
+        pair = pair_key(billing)
+        model = self._models.get(pair)
+        if model is None:
+            return current
+        serial = SerialEvidence._serial(billing.serial)
+        predicted, support = self._nearest(
+            model, serial, own=serial if leave_one_out else None
+        )
+        validation = self._accepted.get((pair, predicted))
+        if not predicted or validation is None:
+            return current
+        alternatives = tuple(
+            sorted(grsi for grsi in self._pair_labels[pair] if grsi != predicted)
+        )
+        return Choice(
+            grsi=predicted,
+            status=STATUS_AUTO,
+            confidence=CONFIDENCE_MEDIUM,
+            method="serial_numeric_series",
+            reason=(
+                f"числовой серийный ряд: {support} ближайших, один ГРСИ; "
+                f"скрытая проверка кандидата: {validation['correct']}/"
+                f"{validation['total']}"
+            ),
+            alternatives=alternatives,
+            equivalent_count=len(self._pair_labels[pair]),
+        )
+
+    def report(self) -> dict:
+        total = self.validation["total"]
+        correct = self.validation["correct"]
+        return {
+            "nearest": self.NEAREST,
+            "min_validation": self.MIN_VALIDATION,
+            "min_candidate_serials": self.MIN_CANDIDATE_SERIALS,
+            "min_validation_rate": self.MIN_VALIDATION_RATE,
+            "training_pairs": len(self._models),
+            "training_serials": self.training_serials,
+            "accepted_candidates": len(self._accepted),
+            "validation": {
+                "total": total,
+                "correct": correct,
+                "rate": round(correct / total, 6) if total else None,
+            },
+            "candidates": [
+                {
+                    "tip": pair[0],
+                    "model": pair[1],
+                    "grsi": grsi,
+                    "serials": counts["serials"],
+                    "validation_total": counts["total"],
+                    "validation_correct": counts["correct"],
+                    "validation_rate": round(counts["correct"] / counts["total"], 6),
+                }
+                for (pair, grsi), counts in sorted(self._accepted.items())
+            ],
+        }
+
+
 def _model_choice(candidates: Sequence[Candidate]) -> Choice:
     if not candidates:
         return Choice()
@@ -771,6 +991,7 @@ def self_check(
     pair_labels: Mapping[tuple[str, str], Counter],
     pair_candidates: Mapping[tuple[str, str], Sequence[Candidate]],
     evidence: SerialEvidence,
+    numeric_evidence: NumericSeriesEvidence,
 ) -> dict:
     """Leave-one-out check of model inference on strict serial+model labels."""
 
@@ -790,6 +1011,7 @@ def self_check(
             choice = evidence.choice(billing, other, leave_one_out=True)
         else:
             choice = _model_choice(pair_candidates.get(key, []))
+        choice = numeric_evidence.audit(billing, choice, leave_one_out=True)
         method = choice.method
         predicted = choice.grsi
         counts[f"{method}_total"] += 1
@@ -844,6 +1066,7 @@ def resolve_rows(
         key: index.candidates(*key) for key in pair_order if not is_non_meter(*key)
     }
     evidence = SerialEvidence(billing_rows, trusted, pair_labels)
+    numeric_evidence = NumericSeriesEvidence(billing_rows, trusted)
 
     choices: dict[int, Choice] = {}
     for billing in billing_rows:
@@ -863,7 +1086,8 @@ def resolve_rows(
             continue
         labels = pair_labels.get(pair_key(billing), Counter())
         if labels:
-            choices[billing.row_no] = evidence.choice(billing, labels)
+            choice = evidence.choice(billing, labels)
+            choices[billing.row_no] = numeric_evidence.audit(billing, choice)
             continue
         model_choice = _model_choice(pair_candidates.get(pair_key(billing), []))
         if model_choice.grsi:
@@ -984,7 +1208,14 @@ def resolve_rows(
     method_counts = Counter(choice.method for choice in choices.values())
     status_counts = Counter(choice.status for choice in choices.values())
     confidence_counts = Counter(choice.confidence for choice in choices.values())
-    check = self_check(billing_rows, trusted, pair_labels, pair_candidates, evidence)
+    check = self_check(
+        billing_rows,
+        trusted,
+        pair_labels,
+        pair_candidates,
+        evidence,
+        numeric_evidence,
+    )
     report = {
         "rows": len(billing_rows),
         "unique_type_models": len(pair_order),
@@ -995,6 +1226,7 @@ def resolve_rows(
         "status": dict(sorted(status_counts.items())),
         "confidence": dict(sorted(confidence_counts.items())),
         "methods": dict(sorted(method_counts.items())),
+        "historical_audit": {"numeric_series": numeric_evidence.report()},
         "self_check": check,
     }
 
@@ -1010,6 +1242,18 @@ def resolve_rows(
         summary_rows.append([f"Решение: {status}", count, ""])
     for method, count in sorted(method_counts.items()):
         summary_rows.append([f"Метод: {method}", count, ""])
+    numeric_report = numeric_evidence.report()
+    numeric_validation = numeric_report["validation"]
+    summary_rows.append(
+        [
+            "Исторический ГРСИ: числовые серийные ряды",
+            f"{numeric_validation['correct']}/{numeric_validation['total']}",
+            (
+                f"доля: {numeric_validation['rate']}; принято кандидатов: "
+                f"{numeric_report['accepted_candidates']}"
+            ),
+        ]
+    )
     summary_rows.append(
         ["Самопроверка", "", "leave-one-out на строгих serial+model метках"]
     )

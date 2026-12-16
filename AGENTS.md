@@ -207,6 +207,13 @@ GRSI confirmed by other serials of exactly the same raw type/model pair
 (`model_serial_consensus`, high) → calibrated serial-prefix/model-majority
 evidence (`serial_prefix`, high; `model_serial_majority`, medium) → one best
 model candidate with at least five verifications (`model_unique`, medium).
+A remaining conflict can be resolved as `serial_numeric_series` (medium): ten
+nearest numeric serials must unanimously confirm one historical GRSI and bracket
+the target value (interpolation, never extrapolation). Each raw type/model +
+candidate pair is accepted separately with >=10 training serials and >=20
+leave-one-serial-out predictions at >=99.5% agreement; certificate expiry and
+registration recency are not historical evidence. The JSON
+`historical_audit.numeric_series` report lists every accepted candidate.
 A prefix needs three other serials and >=98% dominance (length 4..10); a
 whole-model majority needs ten serials and >=98% dominance. Both leave-one-out
 self-check and production use these same thresholds. Sparse unique candidates
@@ -232,12 +239,14 @@ independent FGIS API accuracy benchmark. See `docs/RESOLVE.md`.
 `--matches-parquet` reuses a saved `match` answer without re-uploading billing.
 
 Full 259 757-row calibration/verification run (snapshot 20261201): serial hits
-144 593; GRSI filled for 256 898 (98.90%), of which 158 416 (60.99%) are
-`авто`, 98 482 are review candidates, 2 668 are non-meters and only 191 have no
-candidate. Leave-one-out rates: consensus 99.91%, serial prefix 99.75%, model
-majority 96.31%, supported unique model 98.59%; review-only conflict/ambiguous
-methods are deliberately much weaker. Exact counts and limits are in
-`docs/RESOLVE.md`.
+144 593; GRSI filled for 256 898 (98.90%), of which 168 427 (64.84%) are
+`авто`, 88 471 are review candidates, 2 668 are non-meters and only 191 have no
+candidate. Numeric series restored 10 011 historical numbers through 22 used
+model/candidate pairs (their validation: 2 256/2 256). Leave-one-out rates:
+consensus 99.91%, serial prefix 99.75%, model majority 96.31%, supported unique
+model 98.59%; the numeric-series method scored 763/763 in the final evidence
+chain. Review-only conflict/ambiguous methods are deliberately much weaker.
+Exact counts and limits are in `docs/RESOLVE.md`.
 
 ## Result format (XLSX)
 

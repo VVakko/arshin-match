@@ -18,6 +18,7 @@ from arshin_match.resolve import (
     GRSI_SHEET,
     SUMMARY_SHEET,
     ModelIndex,
+    NumericSeriesEvidence,
     SerialEvidence,
     canon,
     dictionary_query,
@@ -222,6 +223,69 @@ def test_serial_prefix_beats_undecided_model_majority():
     assert choice.grsi == "1-01"
     assert choice.method == "serial_prefix"
     assert choice.status == "авто"
+
+
+def _numeric_series_case(per_candidate: int):
+    tip = model = "ЧИСЛОВАЯ-МОДЕЛЬ"
+    rows = []
+    matches = []
+    row_no = 1
+    for base, grsi in ((100000, "1-01"), (900000, "2-02")):
+        for index in range(per_candidate):
+            number = base + index * 2
+            serial = f"0{number}"
+            rows.append(BillingRow(row_no, serial, str(number), tip, model))
+            record = match(row_no, grsi, model, model)
+            record["mi_number"] = serial
+            matches.append(record)
+            row_no += 1
+    rows.extend(
+        [
+            BillingRow(1000, "100015", "100015", tip, model),
+            BillingRow(1001, "100500", "100500", tip, model),
+        ]
+    )
+    index = ModelIndex([registry_row("1-01", model), registry_row("2-02", model)], [])
+    return rows, matches, index
+
+
+def test_numeric_series_recovers_history_but_does_not_extrapolate():
+    rows, matches, index = _numeric_series_case(30)
+    resolution = resolve_rows(rows, matches, index)
+    by_row = {row[0]: row for row in resolution.rows}
+
+    assert by_row[1000][4] == "1-01"
+    assert by_row[1000][5] == "авто"
+    assert by_row[1000][6] == "средняя"
+    assert by_row[1000][7] == "serial_numeric_series"
+    assert "скрытая проверка кандидата" in by_row[1000][8]
+
+    assert by_row[1001][5] == "проверить"
+    assert by_row[1001][7] == "model_serial_conflict"
+    audit = resolution.report["historical_audit"]["numeric_series"]
+    assert audit["accepted_candidates"] == 2
+    assert audit["validation"]["correct"] == audit["validation"]["total"]
+    assert {candidate["grsi"] for candidate in audit["candidates"]} == {
+        "1-01",
+        "2-02",
+    }
+
+
+def test_numeric_series_requires_calibrated_support():
+    rows, matches, index = _numeric_series_case(5)
+    resolution = resolve_rows(rows, matches, index)
+    by_row = {row[0]: row for row in resolution.rows}
+    assert by_row[1000][7] == "model_serial_conflict"
+    assert by_row[1000][5] == "проверить"
+    audit = resolution.report["historical_audit"]["numeric_series"]
+    assert audit["accepted_candidates"] == 0
+
+
+def test_numeric_series_rejects_a_competitor_at_the_boundary_tie():
+    values = [(number, str(number), "1-01") for number in range(90, 100)]
+    values.append((110, "110", "2-02"))
+    model = ([entry[0] for entry in values], values)
+    assert NumericSeriesEvidence._nearest(model, "100") == ("", 0)
 
 
 def test_queries_use_configured_database():
