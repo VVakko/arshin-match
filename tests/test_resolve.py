@@ -25,6 +25,7 @@ from arshin_match.resolve import (
     SerialEvidence,
     canon,
     dictionary_query,
+    is_non_meter,
     notation_aliases,
     registry_query,
     registry_serials_query,
@@ -186,6 +187,14 @@ def test_resolution_evidence_layers_and_non_meter_rows():
     assert resolution.report["with_grsi"] == 5
     assert resolution.report["without_grsi"] == 2
     assert len(resolution.rows) == len(billing_rows)
+
+
+def test_is_non_meter_covers_calculation_models():
+    assert is_non_meter("Что угодно", "Нет ПУ")
+    assert is_non_meter("Что угодно", "Без ПУ")
+    assert is_non_meter("Что угодно", "Покупка РГ")
+    assert is_non_meter("Что угодно", "покупка рг")
+    assert not is_non_meter("НАРТИС-И300", "НАРТИС-И300-W132")
 
 
 def test_ambiguous_serial_model_hit_requires_review():

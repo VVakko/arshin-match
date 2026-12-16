@@ -305,7 +305,9 @@ def strict_model_match(
     return any(len(alias) >= 8 and model_key.startswith(alias) for alias in aliases)
 
 
-_NON_METER_MODELS = frozenset(canon(value) for value in ("Нет ПУ", "Без ПУ"))
+_NON_METER_MODELS = frozenset(
+    canon(value) for value in ("Нет ПУ", "Без ПУ", "Покупка РГ")
+)
 
 
 def is_non_meter(tip: object, model: object) -> bool:

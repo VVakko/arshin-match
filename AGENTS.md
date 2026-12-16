@@ -231,7 +231,8 @@ self-check and production use these same thresholds. Sparse unique candidates
 unconfirmed serial collisions are filled but marked `проверить` with low
 confidence and alternatives (`model_sparse`, `model_ambiguous`,
 `serial_model_ambiguous`, `model_serial_conflict`). Calculation rows (`Нет ПУ`,
-`Бесприборное потребление`, `Процент от старшей ТУ`) receive no GRSI.
+`Без ПУ`, `Покупка РГ`, `Бесприборное потребление`, `Процент от старшей ТУ`) receive
+no GRSI.
 
 Model normalization uses `cmp_key`, folds Latin O/zero and removes generic
 modification prefixes. Strict serial labels must preserve differentiating
