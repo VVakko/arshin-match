@@ -147,7 +147,7 @@ def test_resolution_evidence_layers_and_non_meter_rows():
         billing(7, "НЕИЗВЕСТНО", "НЕИЗВЕСТНО"),
     ]
     matches = [
-        match(1, "10-01", "НАРТИС-И300"),
+        match(1, "10-01", "НАРТИС-И300", modification="НАРТИС-И300-W132-90"),
         match(6, "99-99", "ДРУГОЙ ПРИБОР"),
     ]
     index = ModelIndex(
@@ -170,10 +170,13 @@ def test_resolution_evidence_layers_and_non_meter_rows():
     assert grsi_value(by_row[1], "Номер ГРСИ") == "10-01"
     assert grsi_value(by_row[1], "Обозначение типа ГРСИ") == "НАРТИС-И300"
     assert grsi_value(by_row[1], "Метод") == "serial_model"
+    assert grsi_value(by_row[1], "Модификация") == "НАРТИС-И300-W132-90"
     assert grsi_value(by_row[2], "Номер ГРСИ") == "10-01"
     assert grsi_value(by_row[2], "Метод") == "model_serial_consensus"
+    assert grsi_value(by_row[2], "Модификация") == "НАРТИС-И300-W132"
     assert grsi_value(by_row[3], "Номер ГРСИ") == "20-02"
     assert grsi_value(by_row[3], "Метод") == "model_unique"
+    assert grsi_value(by_row[3], "Модификация") == "УНИК-1"
     assert grsi_value(by_row[4], "Номер ГРСИ") == "40-04"
     assert grsi_value(by_row[4], "Метод") == "model_ambiguous"
     assert grsi_value(by_row[4], "Решение") == "проверить"
@@ -452,11 +455,14 @@ def test_cached_match_run_writes_resolution_sheets(tmp_path, monkeypatch, capsys
         assert worksheet.max_row == 8  # seven billing rows + header
         headers = [cell.value for cell in next(worksheet.iter_rows(max_row=1))]
         assert headers == list(GRSI_HEADERS)
-        assert headers[2:6] == [
+        assert headers[2:9] == [
             "Тип ПУ из Биллинга",
             "Модель из Биллинга",
             "Номер ГРСИ",
+            "Решение",
+            "Уверенность",
             "Обозначение типа ГРСИ",
+            "Модификация",
         ]
     finally:
         workbook.close()

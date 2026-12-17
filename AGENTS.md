@@ -242,8 +242,9 @@ longest model prefix > weak type prefix. Support counts only break ties after
 designation quality; they never make a candidate confirmed.
 
 Output adds «ГРСИ» (one row per billing row: number, status, confidence,
-method, reason, alternatives; «Обозначение типа ГРСИ» sits right after «Номер
-ГРСИ»), «Кандидаты ГРСИ» (up to five candidates per
+method, reason, alternatives; «Решение» and «Уверенность» sit right after
+«Номер ГРСИ», then «Обозначение типа ГРСИ» and «Модификация»),
+«Кандидаты ГРСИ» (up to five candidates per
 unique model, for grouped manual review) and «Сводка ГРСИ» alongside the usual
 «Аршин»/«Финал». The JSON/report includes a leave-one-out self-check against
 strict serial+model labels; it measures internal consistency and is not an

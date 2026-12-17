@@ -108,9 +108,10 @@ GRSI_HEADERS = (
     "Тип ПУ из Биллинга",
     "Модель из Биллинга",
     "Номер ГРСИ",
-    "Обозначение типа ГРСИ",
     "Решение",
     "Уверенность",
+    "Обозначение типа ГРСИ",
+    "Модификация",
     "Метод",
     "Основание",
     "Равнозначных кандидатов",
@@ -129,9 +130,10 @@ GRSI_WIDTHS = (
     28,
     46,
     14,
-    36,
     16,
     14,
+    36,
+    40,
     28,
     58,
     14,
@@ -354,6 +356,7 @@ class Candidate:
     registry: RegistryInfo
     observed_title: str = ""
     observed_notation: str = ""
+    observed_modification: str = ""
 
     @property
     def sort_key(self) -> tuple:
@@ -503,6 +506,7 @@ class ModelIndex:
                     registry=self.info(grsi),
                     observed_title=entry.title,
                     observed_notation=entry.notation,
+                    observed_modification=entry.modification,
                 )
             )
         return sorted(candidates, key=lambda candidate: candidate.sort_key)[:limit]
@@ -1499,6 +1503,9 @@ def resolve_rows(
                     pub_date=registry.pub_date,
                 )
             notation = notation or clean_text(record.get("mit_notation"))
+        modification = clean_text(record.get("mi_modification")) if record else ""
+        if not modification and model_candidate is not None:
+            modification = model_candidate.observed_modification
         verification = _as_date(record.get("verification_date")) if record else None
         valid = _as_date(record.get("valid_date")) if record else None
         rows.append(
@@ -1508,9 +1515,10 @@ def resolve_rows(
                 billing.tip,
                 billing.model,
                 choice.grsi,
-                notation,
                 choice.status,
                 choice.confidence,
+                notation,
+                modification,
                 choice.method,
                 choice.reason,
                 choice.equivalent_count,
