@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 from collections import Counter
 from pathlib import Path
 
@@ -25,8 +26,11 @@ from arshin_match.resolve import (
     SerialEvidence,
     canon,
     dictionary_query,
+    installation_date,
     is_non_meter,
+    manufacture_year,
     notation_aliases,
+    registration_year,
     registry_query,
     registry_serials_query,
     resolve_choices,
@@ -65,13 +69,14 @@ def dictionary_row(
     }
 
 
-def billing(row_no: int, tip: str, model: str) -> BillingRow:
+def billing(row_no: int, tip: str, model: str, year: str = "") -> BillingRow:
     return BillingRow(
         row_no=row_no,
         serial=f"serial-{row_no}",
         serial_norm=f"SERIAL{row_no}",
         tip=tip,
         model=model,
+        year=year,
     )
 
 
@@ -265,6 +270,95 @@ def test_dominant_model_majority_is_automatic():
     assert choice.grsi == "60947-15"
     assert choice.method == "model_serial_majority"
     assert choice.status == "авто"
+
+
+def _reregistration_conflict(
+    grsi_old: str, grsi_new: str, target: BillingRow
+) -> list[object]:
+    """Same billing pair with strict labels split over two registrations."""
+
+    tip, model = "ЕВРОАЛЬФА", "ЕвроАльфа EA"
+    rows = [billing(n, tip, model) for n in range(1, 9)] + [target]
+    matches = [match(n, grsi_old, "ЕвроАльфа") for n in range(1, 6)] + [
+        match(n, grsi_new, "ЕвроАльфа") for n in range(6, 9)
+    ]
+    index = ModelIndex(
+        [registry_row(grsi_old, "ЕвроАльфа"), registry_row(grsi_new, "ЕвроАльфа")],
+        [],
+    )
+    resolution = resolve_rows(rows, matches, index)
+    return {row[0]: row for row in resolution.rows}[9]
+
+
+def _conflict_target(year: str = "", installed: str = "") -> BillingRow:
+    return BillingRow(
+        row_no=9,
+        serial="serial-9",
+        serial_norm="SERIAL9",
+        tip="ЕВРОАЛЬФА",
+        model="ЕвроАльфа EA",
+        year=year,
+        installed=installed,
+    )
+
+
+def test_registration_year_from_number_suffix():
+    assert registration_year("16666-07") == 2007
+    assert registration_year("16666-97") == 1997
+    assert registration_year("2777-71") == 1971
+    assert registration_year("86200-22") == 2022
+    assert registration_year("без номера") is None
+
+
+def test_billing_date_sanitizers_reject_placeholders():
+    assert manufacture_year("1900") is None
+    assert manufacture_year("0") is None
+    assert manufacture_year("") is None
+    assert manufacture_year("2024") == 2024
+    assert installation_date("2025-10-07 00:00:00") == dt.date(2025, 10, 7)
+    assert installation_date("1900-01-01") is None
+
+
+def test_registration_date_excludes_later_approval():
+    row = _reregistration_conflict(
+        "16666-97", "16666-07", _conflict_target(year="1998")
+    )
+    assert grsi_value(row, "Метод") == "registration_date"
+    assert grsi_value(row, "Номер ГРСИ") == "16666-97"
+    assert grsi_value(row, "Решение") == "авто"
+    assert grsi_value(row, "Альтернативы") == "16666-07"
+
+
+def test_registration_date_keeps_both_in_force_conflict():
+    # 2010: both 1997 and 2007 registrations were in force — production under
+    # the older certificate demonstrably continued, so the conflict stands
+    row = _reregistration_conflict(
+        "16666-97", "16666-07", _conflict_target(year="2010")
+    )
+    assert grsi_value(row, "Метод") == "model_serial_conflict"
+
+
+def test_registration_date_installation_date_fallback():
+    row = _reregistration_conflict(
+        "16666-97", "16666-07", _conflict_target(installed="2005-01-01")
+    )
+    assert grsi_value(row, "Метод") == "registration_date"
+    assert grsi_value(row, "Номер ГРСИ") == "16666-97"
+
+
+def test_registration_date_ignores_placeholder_year():
+    row = _reregistration_conflict(
+        "16666-97", "16666-07", _conflict_target(year="1900")
+    )
+    assert grsi_value(row, "Метод") == "model_serial_conflict"
+
+
+def test_registration_date_keeps_cross_base_conflict():
+    # both bases were in force in 2011: nothing is excluded, review stands
+    row = _reregistration_conflict(
+        "19249-00", "37723-08", _conflict_target(year="2011")
+    )
+    assert grsi_value(row, "Метод") == "model_serial_conflict"
 
 
 def test_serial_prefix_beats_undecided_model_majority():

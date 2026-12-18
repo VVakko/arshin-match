@@ -223,7 +223,16 @@ Optional `serial_numeric_registry` trains only on exact
 `serial_raw_history` resolves strict serial ambiguity only when one GRSI owns the
 raw serial form and at least two verifications independent by date or verifier.
 Weak non-strict serial hits are not promoted (a measured hidden-label check
-rejected that idea).
+rejected that idea). `registration_date` settles review conflicts from the
+optional billing columns «Год выпуска»/«Дата установки» (read by `read_billing`
+as `year`/`installed`; placeholders like 1900/0 and pre-1930 dates are ignored):
+the ГРСИ number suffix is the type approval year (`pub_date` is the FGIS import
+date and cannot serve), so registrations approved after the build year are
+impossible for that meter and the decision stands only when exactly one
+candidate survives (leave-one-out 87% vs 58% for the conflict leader). Picking
+the newest in-force re-registration when several survive was measured at 49%
+and is deliberately not done — production under the old certificate continued.
+Medium confidence; automatic decisions are never overridden.
 A prefix needs three other serials and >=98% dominance (length 4..10); a
 whole-model majority needs ten serials and >=98% dominance. Both leave-one-out
 self-check and production use these same thresholds. Sparse unique candidates

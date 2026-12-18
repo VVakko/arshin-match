@@ -30,7 +30,11 @@ Evidence levels in the output sheet «ГРСИ»:
 * ``model_unique`` — one best model candidate with at least five verifications;
 * ``model_ambiguous`` / ``serial_model_ambiguous`` — a best guess among
   equivalent registrations, requiring review;
-* ``serial_unconfirmed`` — fallback to the calibrated serial-only result.
+* ``serial_unconfirmed`` — fallback to the calibrated serial-only result;
+* ``registration_date`` — for review conflicts, the billing «Год выпуска»
+  (or «Дата установки») selects the ГРСИ registration that was already in
+  force at that date: the suffix of a ГРСИ number is its approval year, so
+  registrations approved later are impossible for that meter.
 
 The original workbook is never modified.  «ГРСИ» has one row per billing row,
 «Кандидаты ГРСИ» is grouped by unique billing type/model (so it stays small),
@@ -1226,6 +1230,98 @@ def _model_choice(candidates: Sequence[Candidate]) -> Choice:
     )
 
 
+# The ГРСИ number suffix is the two-digit year of type approval: 16666-07 was
+# approved in 2007, 2777-71 in 1971.  arshin.grsi.pub_date is the FGIS
+# publication date (mostly the 2018 bulk import) and cannot serve here.
+_GRSI_YEAR_RE = re.compile(r"^\d{4,6}-(\d{2})$")
+# Years below this in the billing columns are placeholders (1900, 0), not data.
+MIN_PLAUSIBLE_YEAR = 1930
+
+
+def registration_year(grsi: object) -> int | None:
+    """Year of type approval encoded in the ГРСИ number suffix, if any."""
+
+    match = _GRSI_YEAR_RE.match(clean_text(grsi))
+    if not match:
+        return None
+    suffix = int(match.group(1))
+    # «-31» is 2031 only while the current year is 2026..2031; «-97» is 1997.
+    cutoff = dt.date.today().year % 100 + 5
+    return 2000 + suffix if suffix <= cutoff else 1900 + suffix
+
+
+def manufacture_year(value: object) -> int | None:
+    """Sanitized «Год выпуска»; placeholders (1900, 0) and text give None."""
+
+    text = clean_text(value)
+    if not text.isdigit():
+        return None
+    year = int(text)
+    if MIN_PLAUSIBLE_YEAR <= year <= dt.date.today().year + 1:
+        return year
+    return None
+
+
+def installation_date(value: object) -> dt.date | None:
+    """Sanitized «Дата установки»; implausibly old dates give None."""
+
+    date = _as_date(value)
+    if date is None or date.year < MIN_PLAUSIBLE_YEAR:
+        return None
+    return date
+
+
+def _registration_date_choice(
+    billing: BillingRow, candidates: Sequence[str]
+) -> Choice | None:
+    """Pick the registration variant that was in force when the meter was built.
+
+    A meter cannot be produced under a type approved after its build year, so
+    candidates approved later are impossible and drop out; the decision stands
+    only when exactly one candidate survives.  When several remain in force —
+    including same-base re-registration chains — the frequency evidence stays:
+    leave-one-out measurement showed that picking the newest in-force
+    re-registration (49%) is worse than the conflict leader (58%), production
+    under the old certificate evidently continued after re-registration.  The
+    build year wins over the installation date: an old meter can be installed
+    decades after its registration was superseded.
+    """
+
+    year = manufacture_year(billing.year)
+    if year is not None:
+        evidence = f"год выпуска {year}"
+    else:
+        installed = installation_date(billing.installed)
+        if installed is None:
+            return None
+        year = installed.year
+        evidence = f"дата установки {installed.isoformat()}"
+    registered: dict[str, int] = {}
+    for grsi in candidates:
+        approved = registration_year(grsi)
+        if approved is None:
+            return None  # unknown approval year: nothing can be excluded
+        registered[grsi] = approved
+    in_force = {grsi: y for grsi, y in registered.items() if y <= year}
+    if len(in_force) != 1:
+        return None
+    grsi = next(iter(in_force))
+    excluded = sorted(grsi_ for grsi_ in registered if grsi_ not in in_force)
+    return Choice(
+        grsi=grsi,
+        status=STATUS_AUTO,
+        confidence=CONFIDENCE_MEDIUM,
+        method="registration_date",
+        reason=(
+            f"{evidence}: действовала только регистрация {grsi} "
+            f"(утверждена в {in_force[grsi]}); позже утверждены: "
+            f"{', '.join(excluded)}"
+        ),
+        alternatives=tuple(excluded),
+        equivalent_count=len(registered),
+    )
+
+
 def resolve_choices(
     billing_rows: Sequence[BillingRow], matches: object
 ) -> tuple[
@@ -1349,6 +1445,12 @@ def self_check(
             choice = registry_numeric_evidence.audit(
                 billing, choice, leave_one_out=True
             )
+        if choice.status == STATUS_REVIEW and choice.grsi and choice.alternatives:
+            refined = _registration_date_choice(
+                billing, (choice.grsi, *choice.alternatives)
+            )
+            if refined is not None:
+                choice = refined
         method = choice.method
         predicted = choice.grsi
         counts[f"{method}_total"] += 1
@@ -1465,6 +1567,18 @@ def resolve_rows(
                 )
                 continue
         choices[billing.row_no] = Choice(reason="кандидаты в ГРСИ не найдены")
+
+    # Registration-year evidence is the last resort for review rows: it never
+    # overrides an automatic decision, it only picks the variant among the
+    # alternatives of a conflict.
+    for billing in billing_rows:
+        choice = choices[billing.row_no]
+        if choice.status == STATUS_REVIEW and choice.grsi and choice.alternatives:
+            refined = _registration_date_choice(
+                billing, (choice.grsi, *choice.alternatives)
+            )
+            if refined is not None:
+                choices[billing.row_no] = refined
 
     rows: list[list[object]] = []
     for billing in billing_rows:

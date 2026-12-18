@@ -176,6 +176,30 @@ def test_columns_map_optional_fields(tmp_path):
     assert (row.dogovor, row.kod_object, row.id_pu) == ("Д-1", "О-1", "42")
 
 
+def test_read_billing_year_and_installed_columns(tmp_path):
+    import datetime as dt
+
+    path = write_billing(
+        tmp_path / "billing.xlsx",
+        [
+            "Номер строки",
+            "Серийный номер",
+            "Тип ПУ",
+            "Модель",
+            "Год выпуска",
+            "Дата установки",
+        ],
+        [
+            [1, "007", "Т1", "М1", "2011", dt.datetime(2012, 2, 1)],
+            [2, "008", "Т1", "М1", None, None],
+        ],
+    )
+    extract = m.read_billing(path)
+    first, second = extract.rows
+    assert (first.year, first.installed) == ("2011", "2012-02-01 00:00:00")
+    assert (second.year, second.installed) == ("", "")
+
+
 def test_columns_map_optional_columns_may_be_absent(tmp_path):
     # The same map must work on a sheet without contract/object/ID columns
     # (data/sample.xlsx has none of them).

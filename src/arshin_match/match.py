@@ -76,11 +76,13 @@ DEFAULT_COLUMNS = {
     "serial": "Серийный номер",
     "tip": "Тип ПУ",
     "model": "Модель",
+    "year": "Год выпуска",
+    "installed": "Дата установки",
 }
 # Optional logical fields: read only when the map names them, and tolerated
 # when the sheet lacks the named header (the billing sample has no
 # contract/object/ID columns).
-OPTIONAL_FIELDS = ("dogovor", "kod_object", "id")
+OPTIONAL_FIELDS = ("dogovor", "kod_object", "id", "year", "installed")
 KNOWN_FIELDS = (*DEFAULT_COLUMNS, *OPTIONAL_FIELDS)
 
 # Control characters must not reach the CSV upload (AGENTS.md).
@@ -103,6 +105,8 @@ class BillingRow:
     dogovor: str = ""
     kod_object: str = ""
     id_pu: str = ""
+    year: str = ""
+    installed: str = ""
 
 
 @dataclass(frozen=True)
@@ -260,6 +264,8 @@ def read_billing(
                     dogovor=cell(raw, "dogovor"),
                     kod_object=cell(raw, "kod_object"),
                     id_pu=cell(raw, "id"),
+                    year=cell(raw, "year"),
+                    installed=cell(raw, "installed"),
                 )
             )
         return BillingExtract(
