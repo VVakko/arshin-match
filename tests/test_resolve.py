@@ -24,6 +24,7 @@ from arshin_match.resolve import (
     NumericSeriesEvidence,
     RegistryNumericSeriesEvidence,
     SerialEvidence,
+    VerificationWindows,
     canon,
     dictionary_query,
     installation_date,
@@ -37,6 +38,7 @@ from arshin_match.resolve import (
     resolve_rows,
     run,
     strict_model_match,
+    verification_windows_query,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -273,7 +275,7 @@ def test_dominant_model_majority_is_automatic():
 
 
 def _reregistration_conflict(
-    grsi_old: str, grsi_new: str, target: BillingRow
+    grsi_old: str, grsi_new: str, target: BillingRow, windows=None
 ) -> list[object]:
     """Same billing pair with strict labels split over two registrations."""
 
@@ -286,7 +288,7 @@ def _reregistration_conflict(
         [registry_row(grsi_old, "ЕвроАльфа"), registry_row(grsi_new, "ЕвроАльфа")],
         [],
     )
-    resolution = resolve_rows(rows, matches, index)
+    resolution = resolve_rows(rows, matches, index, windows=windows)
     return {row[0]: row for row in resolution.rows}[9]
 
 
@@ -334,6 +336,61 @@ def test_registration_date_keeps_both_in_force_conflict():
     # the older certificate demonstrably continued, so the conflict stands
     row = _reregistration_conflict(
         "16666-97", "16666-07", _conflict_target(year="2010")
+    )
+    assert grsi_value(row, "Метод") == "model_serial_conflict"
+
+
+def test_verification_window_density():
+    windows = VerificationWindows(
+        [
+            {"mit_number": "1-01", "y": 2020, "n": 3},
+            {"mit_number": "1-01", "y": 2021, "n": 4},
+        ]
+    )
+    assert windows.density("1-01", 2020) == 7
+    assert windows.density("1-01", 2021) == 4
+    assert windows.density("2-02", 2020) == 0
+
+
+def test_verification_window_resolves_in_force_conflict():
+    windows = VerificationWindows(
+        [
+            {"mit_number": "16666-97", "y": 2010, "n": 5},
+            {"mit_number": "16666-97", "y": 2011, "n": 5},
+            {"mit_number": "16666-07", "y": 2010, "n": 500},
+            {"mit_number": "16666-07", "y": 2011, "n": 400},
+        ]
+    )
+    row = _reregistration_conflict(
+        "16666-97", "16666-07", _conflict_target(year="2010"), windows=windows
+    )
+    assert grsi_value(row, "Метод") == "verification_window"
+    assert grsi_value(row, "Номер ГРСИ") == "16666-07"
+    assert grsi_value(row, "Решение") == "авто"
+
+
+def test_verification_window_needs_dominance():
+    windows = VerificationWindows(
+        [
+            {"mit_number": "16666-97", "y": 2010, "n": 100},
+            {"mit_number": "16666-07", "y": 2010, "n": 90},
+        ]
+    )
+    row = _reregistration_conflict(
+        "16666-97", "16666-07", _conflict_target(year="2010"), windows=windows
+    )
+    assert grsi_value(row, "Метод") == "model_serial_conflict"
+
+
+def test_verification_window_needs_support():
+    windows = VerificationWindows(
+        [
+            {"mit_number": "16666-97", "y": 2010, "n": 1},
+            {"mit_number": "16666-07", "y": 2010, "n": 5},
+        ]
+    )
+    row = _reregistration_conflict(
+        "16666-97", "16666-07", _conflict_target(year="2010"), windows=windows
     )
     assert grsi_value(row, "Метод") == "model_serial_conflict"
 
@@ -505,6 +562,7 @@ def test_numeric_series_rejects_a_competitor_at_the_boundary_tie():
 def test_queries_use_configured_database():
     assert "custom_db.grsi" in registry_query("custom_db")
     assert "custom_db.poverki" in dictionary_query("custom_db")
+    assert "custom_db.poverki" in verification_windows_query("custom_db")
     serial_query = registry_serials_query("custom_db", [("1-01", "НЕВА", "МОД 'А'")])
     assert "custom_db.poverki" in serial_query
     group_by = "GROUP BY mit_number, mit_notation, mi_modification, mi_number"
@@ -524,6 +582,10 @@ def test_cached_match_run_writes_resolution_sheets(tmp_path, monkeypatch, capsys
             [registry_row("10-01", "НАРТИС-И300")],
             [dictionary_row("10-01", "НАРТИС-И300", "НАРТИС-И300-W132")],
         ),
+    )
+    monkeypatch.setattr(
+        "arshin_match.resolve.load_verification_windows",
+        lambda client: VerificationWindows([]),
     )
     out = tmp_path / "resolved.xlsx"
     args = argparse.Namespace(

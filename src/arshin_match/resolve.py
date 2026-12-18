@@ -32,9 +32,11 @@ Evidence levels in the output sheet «ГРСИ»:
   equivalent registrations, requiring review;
 * ``serial_unconfirmed`` — fallback to the calibrated serial-only result;
 * ``registration_date`` — for review conflicts, the billing «Год выпуска»
-  (or «Дата установки») selects the ГРСИ registration that was already in
-  force at that date: the suffix of a ГРСИ number is its approval year, so
-  registrations approved later are impossible for that meter.
+  (or «Дата установки») excludes ГРСИ registrations approved after that
+  date: the suffix of a ГРСИ number is its approval year;
+* ``verification_window`` — when several registrations were in force at the
+  build year, the snapshot's first-verification histogram picks the type that
+  entered FGIS around that year (share >=90%, support >=10 serials).
 
 The original workbook is never modified.  «ГРСИ» has one row per billing row,
 «Кандидаты ГРСИ» is grouped by unique billing type/model (so it stays small),
@@ -203,6 +205,29 @@ SELECT
 FROM {database}.poverki
 WHERE {electricity_filter_sql()}
 GROUP BY mit_number, mit_title, mit_notation, mi_modification
+""".strip()
+
+
+def verification_windows_query(database: str = "arshin") -> str:
+    """First-verification-year histogram per GRSI number.
+
+    For every electricity meter serial the earliest verification date is
+    reduced to its year and counted per ``mit_number``.  FGIS was populated
+    in bulk from 2019-2020, so this is not a production window; it shows how
+    actively each type entered the registry in a given year, which is what
+    separates registrations that were simultaneously in force at the meter's
+    build year.
+    """
+    database = _check_ident("database", database)
+    return f"""
+SELECT mit_number, toYear(first_date) AS y, count() AS n
+FROM (
+    SELECT mit_number, mi_number, min(verification_date) AS first_date
+    FROM {database}.poverki
+    WHERE {electricity_filter_sql()} AND verification_date IS NOT NULL
+    GROUP BY mit_number, mi_number
+)
+GROUP BY mit_number, y
 """.strip()
 
 
@@ -537,6 +562,47 @@ def load_model_tables(
     registry = pq.read_table(io.BytesIO(registry_payload)).to_pylist()
     dictionary = pq.read_table(io.BytesIO(dictionary_payload)).to_pylist()
     return registry, dictionary
+
+
+class VerificationWindows:
+    """First-verification counts per GRSI number and year.
+
+    A meter built in year Y entered the registry around Y (build or first
+    verification).  When several registrations were simultaneously in force
+    at Y, the type whose registry activity in ``[Y, Y + WINDOW_YEARS]``
+    dominates is the one the meter was built under.  Leave-one-out on strict
+    serial labels measured 94.7% agreement at SHARE=0.9 (vs 58% for the
+    conflict leader), measured on the full 259 757-row billing export.
+    """
+
+    WINDOW_YEARS = 1  # density covers [Y, Y + WINDOW_YEARS]
+    MIN_DENSITY = 10
+    SHARE = 0.9
+
+    def __init__(self, rows: Sequence[Mapping]):
+        self.counts: dict[str, Counter] = defaultdict(Counter)
+        for row in rows:
+            grsi = clean_text(row.get("mit_number"))
+            year = row.get("y")
+            if grsi and year:
+                self.counts[grsi][int(year)] += int(row.get("n") or 0)
+
+    def density(self, grsi: str, year: int) -> int:
+        hist = self.counts.get(grsi)
+        if not hist:
+            return 0
+        return sum(
+            hist.get(year + offset, 0) for offset in range(self.WINDOW_YEARS + 1)
+        )
+
+
+def load_verification_windows(client: ClickHouseClient) -> VerificationWindows:
+    """Read the first-verification histogram over HTTP."""
+
+    payload = client.query(
+        verification_windows_query(client.settings.db), fmt="Parquet"
+    )
+    return VerificationWindows(pq.read_table(io.BytesIO(payload)).to_pylist())
 
 
 @dataclass(frozen=True)
@@ -1272,19 +1338,22 @@ def installation_date(value: object) -> dt.date | None:
 
 
 def _registration_date_choice(
-    billing: BillingRow, candidates: Sequence[str]
+    billing: BillingRow,
+    candidates: Sequence[str],
+    windows: VerificationWindows | None = None,
 ) -> Choice | None:
     """Pick the registration variant that was in force when the meter was built.
 
     A meter cannot be produced under a type approved after its build year, so
     candidates approved later are impossible and drop out; the decision stands
-    only when exactly one candidate survives.  When several remain in force —
-    including same-base re-registration chains — the frequency evidence stays:
-    leave-one-out measurement showed that picking the newest in-force
-    re-registration (49%) is worse than the conflict leader (58%), production
-    under the old certificate evidently continued after re-registration.  The
-    build year wins over the installation date: an old meter can be installed
-    decades after its registration was superseded.
+    only when exactly one candidate survives.  When several remain in force,
+    the first-verification histogram decides (``verification_window``): the
+    type that entered the registry around the build year is the one the meter
+    was built under.  Picking the newest in-force re-registration instead was
+    measured at 49% and is deliberately not done — production under the old
+    certificate evidently continued after re-registration.  The build year
+    wins over the installation date: an old meter can be installed decades
+    after its registration was superseded.
     """
 
     year = manufacture_year(billing.year)
@@ -1303,23 +1372,43 @@ def _registration_date_choice(
             return None  # unknown approval year: nothing can be excluded
         registered[grsi] = approved
     in_force = {grsi: y for grsi, y in registered.items() if y <= year}
-    if len(in_force) != 1:
-        return None
-    grsi = next(iter(in_force))
-    excluded = sorted(grsi_ for grsi_ in registered if grsi_ not in in_force)
-    return Choice(
-        grsi=grsi,
-        status=STATUS_AUTO,
-        confidence=CONFIDENCE_MEDIUM,
-        method="registration_date",
-        reason=(
-            f"{evidence}: действовала только регистрация {grsi} "
-            f"(утверждена в {in_force[grsi]}); позже утверждены: "
-            f"{', '.join(excluded)}"
-        ),
-        alternatives=tuple(excluded),
-        equivalent_count=len(registered),
-    )
+    if len(in_force) == 1:
+        grsi = next(iter(in_force))
+        excluded = sorted(grsi_ for grsi_ in registered if grsi_ not in in_force)
+        return Choice(
+            grsi=grsi,
+            status=STATUS_AUTO,
+            confidence=CONFIDENCE_MEDIUM,
+            method="registration_date",
+            reason=(
+                f"{evidence}: действовала только регистрация {grsi} "
+                f"(утверждена в {in_force[grsi]}); позже утверждены: "
+                f"{', '.join(excluded)}"
+            ),
+            alternatives=tuple(excluded),
+            equivalent_count=len(registered),
+        )
+    if len(in_force) > 1 and windows is not None:
+        density = {grsi: windows.density(grsi, year) for grsi in in_force}
+        total = sum(density.values())
+        if total >= windows.MIN_DENSITY:
+            best = max(density, key=density.get)
+            share = density[best] / total
+            if density[best] >= windows.MIN_DENSITY and share >= windows.SHARE:
+                return Choice(
+                    grsi=best,
+                    status=STATUS_AUTO,
+                    confidence=CONFIDENCE_MEDIUM,
+                    method="verification_window",
+                    reason=(
+                        f"{evidence}: из действующих кандидатов первые поверки "
+                        f"{year}-{year + windows.WINDOW_YEARS} у {best}: "
+                        f"{density[best]}/{total} ({share:.0%})"
+                    ),
+                    alternatives=tuple(sorted(g for g in registered if g != best)),
+                    equivalent_count=len(registered),
+                )
+    return None
 
 
 def resolve_choices(
@@ -1420,6 +1509,7 @@ def self_check(
     numeric_evidence: NumericSeriesEvidence,
     alias_numeric_evidence: NumericSeriesEvidence,
     registry_numeric_evidence: RegistryNumericSeriesEvidence | None = None,
+    windows: VerificationWindows | None = None,
 ) -> dict:
     """Leave-one-out check of model inference on strict serial+model labels."""
 
@@ -1447,7 +1537,7 @@ def self_check(
             )
         if choice.status == STATUS_REVIEW and choice.grsi and choice.alternatives:
             refined = _registration_date_choice(
-                billing, (choice.grsi, *choice.alternatives)
+                billing, (choice.grsi, *choice.alternatives), windows
             )
             if refined is not None:
                 choice = refined
@@ -1497,6 +1587,7 @@ def resolve_rows(
     index: ModelIndex,
     *,
     registry_serials: object | None = None,
+    windows: VerificationWindows | None = None,
 ) -> Resolution:
     """Resolve every billing row and render the three additional result sheets."""
 
@@ -1575,7 +1666,7 @@ def resolve_rows(
         choice = choices[billing.row_no]
         if choice.status == STATUS_REVIEW and choice.grsi and choice.alternatives:
             refined = _registration_date_choice(
-                billing, (choice.grsi, *choice.alternatives)
+                billing, (choice.grsi, *choice.alternatives), windows
             )
             if refined is not None:
                 choices[billing.row_no] = refined
@@ -1692,6 +1783,7 @@ def resolve_rows(
         numeric_evidence,
         alias_numeric_evidence,
         registry_numeric_evidence,
+        windows,
     )
     historical_audit = {
         "numeric_series": numeric_evidence.report(),
@@ -1899,8 +1991,14 @@ def run(args: argparse.Namespace, settings: Settings | None = None) -> int:
         len(registry_rows),
         len(index.entries),
     )
+    logger.info("reading the first-verification windows")
+    windows = load_verification_windows(client)
     resolution = resolve_rows(
-        extract.rows, matches, index, registry_serials=registry_serials
+        extract.rows,
+        matches,
+        index,
+        registry_serials=registry_serials,
+        windows=windows,
     )
 
     sheets = [

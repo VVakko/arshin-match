@@ -229,10 +229,16 @@ as `year`/`installed`; placeholders like 1900/0 and pre-1930 dates are ignored):
 the ГРСИ number suffix is the type approval year (`pub_date` is the FGIS import
 date and cannot serve), so registrations approved after the build year are
 impossible for that meter and the decision stands only when exactly one
-candidate survives (leave-one-out 87% vs 58% for the conflict leader). Picking
-the newest in-force re-registration when several survive was measured at 49%
-and is deliberately not done — production under the old certificate continued.
-Medium confidence; automatic decisions are never overridden.
+candidate survives (leave-one-out 87% vs 58% for the conflict leader). When
+several registrations were in force at the build year, `verification_window`
+decides from a per-ГРСИ first-verification histogram of the snapshot: the type
+whose serials entered FGIS in the build year and the next one must hold >=90%
+share with >=10 serials of support (leave-one-out 94.7%). The histogram
+measures registry enrollment activity, not production (FGIS was populated in
+bulk from 2019-2020); picking the newest in-force registration without the
+histogram was measured at 49% and is deliberately not done — production under
+the old certificate continued. Medium confidence; automatic decisions are
+never overridden.
 A prefix needs three other serials and >=98% dominance (length 4..10); a
 whole-model majority needs ten serials and >=98% dominance. Both leave-one-out
 self-check and production use these same thresholds. Sparse unique candidates
