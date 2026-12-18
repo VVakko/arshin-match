@@ -36,7 +36,11 @@ Evidence levels in the output sheet «ГРСИ»:
   date: the suffix of a ГРСИ number is its approval year;
 * ``verification_window`` — when several registrations were in force at the
   build year, the snapshot's first-verification histogram picks the type that
-  entered FGIS around that year (share >=90%, support >=10 serials).
+  entered FGIS around that year (share >=90%, support >=10 serials);
+* ``resolved_pair_majority`` — the rest of the billing pair («Тип + Модель»)
+  was resolved by serial or date evidence with a >=98% dominant ГРСИ number;
+  review rows never vote, so the decision cannot confirm itself, and pairs
+  whose strict serial labels disagree are vetoed (measured 28.6%).
 
 The original workbook is never modified.  «ГРСИ» has one row per billing row,
 «Кандидаты ГРСИ» is grouped by unique billing type/model (so it stays small),
@@ -179,6 +183,15 @@ STATUS_NOT_METER = "не ПУ"
 CONFIDENCE_HIGH = "высокая"
 CONFIDENCE_MEDIUM = "средняя"
 CONFIDENCE_LOW = "низкая"
+
+# Pair consensus over resolved labels: strict serial labels and the date-rule
+# decisions are independent evidence; consensus/majority/numeric labels are
+# derived from the same strict serial labels and would double-count them.
+RESOLVED_LABEL_METHODS = frozenset(
+    {"serial_model", "registration_date", "verification_window"}
+)
+RESOLVED_PAIR_MIN_SUPPORT = 10
+RESOLVED_PAIR_DOMINANCE = 0.98
 
 
 def registry_query(database: str = "arshin") -> str:
@@ -1411,6 +1424,40 @@ def _registration_date_choice(
     return None
 
 
+def _resolved_pair_choice(
+    pool: Counter | None, strict_labels: Counter
+) -> Choice | None:
+    """Extend a dominant label of already-resolved rows of the billing pair.
+
+    The pool counts ГРСИ numbers of the pair's rows resolved by independent
+    evidence (strict serial+model match or the date rules).  A review row
+    never votes, so this can never confirm itself.  Pairs whose strict serial
+    labels already disagree are never resolved here: leave-one-out on the
+    259 757-row export measured 28.6% on that population — the minority of a
+    re-registered model is a real, correlated cluster of meters (e.g. Меркурий
+    230 under 23345-07 vs 80590-20), not noise the majority can absorb.
+    """
+
+    if not pool or len(strict_labels) > 1:
+        return None
+    best, count = min(pool.items(), key=lambda item: (-item[1], item[0]))
+    total = sum(pool.values())
+    if count >= RESOLVED_PAIR_MIN_SUPPORT and count / total >= RESOLVED_PAIR_DOMINANCE:
+        return Choice(
+            grsi=best,
+            status=STATUS_AUTO,
+            confidence=CONFIDENCE_MEDIUM,
+            method="resolved_pair_majority",
+            reason=(
+                f"остальные строки пары «Тип+Модель»: {count}/{total} "
+                f"решённых меток ({count / total:.1%}) — {best}"
+            ),
+            alternatives=tuple(sorted(g for g in pool if g != best)),
+            equivalent_count=len(pool),
+        )
+    return None
+
+
 def resolve_choices(
     billing_rows: Sequence[BillingRow], matches: object
 ) -> tuple[
@@ -1516,6 +1563,8 @@ def self_check(
     counts: Counter = Counter()
     examples: list[dict] = []
     example_counts: Counter = Counter()
+    pending: list[tuple[BillingRow, Choice, str]] = []
+    resolved: dict[tuple[str, str], Counter] = defaultdict(Counter)
     for billing in billing_rows:
         truth = trusted.get(billing.row_no)
         if not truth:
@@ -1541,6 +1590,19 @@ def self_check(
             )
             if refined is not None:
                 choice = refined
+        if choice.method in RESOLVED_LABEL_METHODS and choice.grsi:
+            resolved[key][choice.grsi] += 1
+        pending.append((billing, choice, truth))
+    # second pass: pair consensus over resolved labels.  The target row is a
+    # review row here, so its own label never entered the pool: no self-vote.
+    for billing, choice, truth in pending:
+        if choice.status == STATUS_REVIEW:
+            consensus = _resolved_pair_choice(
+                resolved.get(pair_key(billing)),
+                pair_labels.get(pair_key(billing), Counter()),
+            )
+            if consensus is not None:
+                choice = consensus
         method = choice.method
         predicted = choice.grsi
         counts[f"{method}_total"] += 1
@@ -1671,6 +1733,29 @@ def resolve_rows(
             if refined is not None:
                 choices[billing.row_no] = refined
 
+    # Pair consensus over resolved labels: when the rest of the billing pair
+    # («Тип + Модель») was resolved by serial or date evidence with an
+    # overwhelming majority, extend that label to the still-unresolved rows
+    # (typically rows without a build year).  Review rows never vote, so a row
+    # can never confirm itself.
+    resolved: dict[tuple[str, str], Counter] = defaultdict(Counter)
+    for billing in billing_rows:
+        choice = choices[billing.row_no]
+        if choice.method in RESOLVED_LABEL_METHODS and choice.grsi:
+            resolved[pair_key(billing)][choice.grsi] += 1
+    pair_audit = Counter()
+    for billing in billing_rows:
+        if choices[billing.row_no].status != STATUS_REVIEW:
+            continue
+        strict = pair_labels.get(pair_key(billing), Counter())
+        consensus = _resolved_pair_choice(resolved.get(pair_key(billing)), strict)
+        if consensus is not None:
+            choices[billing.row_no] = consensus
+            kind = "no_strict" if not strict else "unanimous"
+            pair_audit[f"{kind}_rows"] += 1
+            if len(resolved[pair_key(billing)]) > 1:
+                pair_audit["dissenting_pool_rows"] += 1
+
     rows: list[list[object]] = []
     for billing in billing_rows:
         choice = choices[billing.row_no]
@@ -1791,6 +1876,13 @@ def resolve_rows(
     }
     if registry_numeric_evidence is not None:
         historical_audit["registry_series"] = registry_numeric_evidence.report()
+    historical_audit["resolved_pair"] = {
+        "fired_rows": sum(
+            pair_audit[k]
+            for k in ("no_strict_rows", "unanimous_rows", "split_strict_rows")
+        ),
+        "by_pair_kind": dict(sorted(pair_audit.items())),
+    }
     report = {
         "rows": len(billing_rows),
         "unique_type_models": len(pair_order),

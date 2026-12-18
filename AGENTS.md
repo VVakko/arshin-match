@@ -239,6 +239,16 @@ bulk from 2019-2020); picking the newest in-force registration without the
 histogram was measured at 49% and is deliberately not done — production under
 the old certificate continued. Medium confidence; automatic decisions are
 never overridden.
+`resolved_pair_majority` covers review rows that have neither a build year nor a
+serial hit: the pair's rows already resolved by **independent** evidence
+(`serial_model`, `registration_date`, `verification_window`) vote, and one ГРСИ
+holding >=98% of >=10 resolved labels is transferred. Consensus, model-majority
+and numeric labels never enter the pool — they are derived from the same strict
+serials and would double-count them — and a review row cannot vote for itself.
+Pairs whose strict serial labels disagree are vetoed: leave-one-out measured
+28.6% on that population (the minority of a re-registered model, e.g. Меркурий
+230 23345-07 vs 80590-20, is a real correlated cluster, not noise). Thresholds
+are the calibrated `model_serial_majority` ones. Medium confidence.
 A prefix needs three other serials and >=98% dominance (length 4..10); a
 whole-model majority needs ten serials and >=98% dominance. Both leave-one-out
 self-check and production use these same thresholds. Sparse unique candidates

@@ -25,6 +25,7 @@ from arshin_match.resolve import (
     RegistryNumericSeriesEvidence,
     SerialEvidence,
     VerificationWindows,
+    _resolved_pair_choice,
     canon,
     dictionary_query,
     installation_date,
@@ -393,6 +394,63 @@ def test_verification_window_needs_support():
         "16666-97", "16666-07", _conflict_target(year="2010"), windows=windows
     )
     assert grsi_value(row, "Метод") == "model_serial_conflict"
+
+
+def _pair_without_serial(votes: int, target_year: str = "") -> list[object]:
+    """A billing pair whose rows have no serial hits at all.
+
+    The first ``votes`` rows carry a build year that leaves only the older
+    registration in force, so the date rule resolves them; the target row has
+    no year and can only be covered by the consensus of those resolved labels.
+    """
+
+    tip, model = "ЕВРОАЛЬФА", "ЕвроАльфа EA"
+    rows = [billing(n, tip, model, year="2000") for n in range(1, votes + 1)]
+    rows.append(billing(100, tip, model, year=target_year))
+    index = ModelIndex(
+        [registry_row("16666-97", "ЕвроАльфа"), registry_row("16666-07", "ЕвроАльфа")],
+        [],
+    )
+    resolution = resolve_rows(rows, [], index)
+    return {row[0]: row for row in resolution.rows}[100]
+
+
+def test_resolved_pair_majority_needs_support():
+    row = _pair_without_serial(9)
+    assert grsi_value(row, "Метод") == "model_ambiguous"
+    assert grsi_value(row, "Решение") == "проверить"
+
+
+def test_resolved_pair_majority_extends_date_rule_labels():
+    row = _pair_without_serial(10)
+    assert grsi_value(row, "Метод") == "resolved_pair_majority"
+    assert grsi_value(row, "Номер ГРСИ") == "16666-97"
+    assert grsi_value(row, "Решение") == "авто"
+    assert grsi_value(row, "Уверенность") == "средняя"
+
+
+def test_resolved_pair_majority_never_overrides_automatic():
+    row = _pair_without_serial(10, target_year="2000")
+    assert grsi_value(row, "Метод") == "registration_date"
+
+
+def test_resolved_pair_choice_requires_dominance():
+    assert (
+        _resolved_pair_choice(Counter({"16666-97": 10, "16666-07": 1}), Counter())
+        is None
+    )
+    winner = _resolved_pair_choice(Counter({"16666-97": 49, "16666-07": 1}), Counter())
+    assert winner is not None
+    assert winner.grsi == "16666-97"
+    assert winner.alternatives == ("16666-07",)
+
+
+def test_resolved_pair_choice_blocked_by_split_strict_labels():
+    # re-registered model with a real minority cluster (Меркурий 230 case):
+    # leave-one-out measured 28.6% here, so disagreeing serial labels veto
+    pool = Counter({"23345-07": 50, "80590-20": 1})
+    strict = Counter({"23345-07": 50, "80590-20": 2})
+    assert _resolved_pair_choice(pool, strict) is None
 
 
 def test_registration_date_installation_date_fallback():
